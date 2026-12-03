@@ -1,59 +1,166 @@
-# NobodyFileManager
+<div align="center">
 
-[English](#english) · [Türkçe](#türkçe)
+<img src="assets/app-icon.svg" width="88" height="88" alt="NobodyFileManager icon">
+
+# NobodyFileManager (NFM)
+
+**A fast, modern Windows file manager built with Rust — combining local browsing, split panes, FTP/FTPS, WebView2 tabs, and an integrated PowerShell terminal in one window.**
+
+[English](#english) · [Türkçe](#türkçe) · [Download Latest Release](https://github.com/afatsumert/NobodyFileManager/releases/latest)
+
+[![Latest Release](https://img.shields.io/github/v/release/afatsumert/NobodyFileManager?style=flat-square&label=Release&color=2563eb)](https://github.com/afatsumert/NobodyFileManager/releases/latest)
+[![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0ea5e9?style=flat-square)](https://github.com/afatsumert/NobodyFileManager/releases/latest)
+[![Built with Rust](https://img.shields.io/badge/Built%20with-Rust-f97316?style=flat-square)](Cargo.toml)
+[![Publish Windows release](https://img.shields.io/github/actions/workflow/status/afatsumert/NobodyFileManager/release.yml?branch=main&style=flat-square&label=Windows%20Release)](https://github.com/afatsumert/NobodyFileManager/actions/workflows/release.yml)
+
+</div>
+
+---
+
+<a id="english"></a>
 
 ## English
 
-**NobodyFileManager (NFM)** is a Windows file manager written in Rust. Browse local drives, manage FTP files and open web pages from the same window.
+**NobodyFileManager (NFM)** is a lightweight, native-feeling Windows file manager written in Rust with `eframe`/`egui` and custom OpenGL visual effects. It is designed for daily file workflows as well as web and remote server management without switching apps.
 
-- **File browsing** with tabs, split panes, Quick Access, search and list, details or icon views.
-- **File management** with inline renaming, multi-selection, drag and drop, folder colors and image thumbnails.
-- **FTP and explicit FTPS** with recursive transfers, remote bookmarks and upload conflict choices.
-- **WebView2 tabs** with web bookmarks and an option to open published FTP files in a web tab.
-- **Integrated PowerShell** with a local HTTPS development server option.
-- **English and Turkish UI** via **Settings → Language**. NFM remembers the selection.
+<div align="center">
+  <img src="docs/screenshots/nfm-dark-en.png" alt="NobodyFileManager Dark Theme in English" width="100%">
+  <p><em>Dark theme with custom folder colors, document previews, image thumbnails, Quick Access, and tabs.</em></p>
+</div>
 
-### Build on Windows
+### Download for Windows
 
-Install [Rust](https://www.rust-lang.org/tools/install), the Visual Studio C++ build tools and the [WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/). NFM links the loader from the [Microsoft.Web.WebView2 NuGet SDK](https://www.nuget.org/packages/Microsoft.Web.WebView2). The build script finds the SDK in the NuGet package cache. If you unpacked it elsewhere, point `WEBVIEW2_SDK_DIR` at its `build/native` folder.
+| Package | Description | Download |
+| :--- | :--- | :--- |
+| **Windows Installer (`.exe`)** | Standard Inno Setup 6 installer (`NobodyFileManager-Setup-x64.exe`, English & Turkish setup UI, no admin privileges required) | [Download Installer](https://github.com/afatsumert/NobodyFileManager/releases/latest/download/NobodyFileManager-Setup-x64.exe) |
+| **Portable Executable (`.exe`)** | Standalone single-file executable (`NobodyFileManager-Portable-x64.exe`), no installation needed | [Download Portable](https://github.com/afatsumert/NobodyFileManager/releases/latest/download/NobodyFileManager-Portable-x64.exe) |
+| **SHA-256 Checksums** | Cryptographic verification hashes for both release binaries | [View `SHA256SUMS.txt`](https://github.com/afatsumert/NobodyFileManager/releases/latest/download/SHA256SUMS.txt) |
+| **All Releases & Notes** | Full changelog and previous versions on GitHub Releases | [GitHub Releases](https://github.com/afatsumert/NobodyFileManager/releases/latest) |
+
+> **Requirement:** Windows 10/11 (x64). Web tabs use Microsoft Edge WebView2 Runtime (already installed on modern Windows 10/11 systems).
+
+### More Views
+
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/nfm-split-tr.png" alt="Split View with Independent Pane Layouts" width="100%">
+      <br>
+      <sub><b>Split View:</b> Horizontal/vertical split panes with independent view modes, sorting, and drag-and-drop between panes.</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/nfm-light-en.png" alt="Light Theme" width="100%">
+      <br>
+      <sub><b>Light & Dark Themes:</b> Clean translucent surfaces that adapt instantly between Dark and Light mode.</sub>
+    </td>
+  </tr>
+</table>
+
+### Key Features
+
+| Area | Capabilities |
+| :--- | :--- |
+| **Tabs & Split Panes** | Multi-tab browsing, horizontal/vertical split views, independent view mode (`List`, `Details`, `Grid`) and sorting per pane, middle-click folders/shortcuts to open in a new tab, and multi-window launch (`Open in new window`). |
+| **File Operations & Visuals** | Inline renaming (`F2` or slow click), marquee & multi-selection, drag-and-drop (`Ctrl` copy, `Shift` move, right-drag menu), custom folder colors, document leaf previews, and real image thumbnails. |
+| **FTP & Explicit FTPS** | Saved FTP/FTPS profiles with DPAPI-encrypted credentials, recursive folder transfers, upload conflict prompts, remote bookmarks, and "Open in Web Tab" support. |
+| **WebView2 Browser Tabs** | Open web pages and published FTP URLs inside NFM tabs with web bookmarks and unified toolbar height. |
+| **Integrated PowerShell** | Embedded PowerShell console scoped to the active directory, plus an optional local HTTPS development server. |
+| **Bilingual UI & Themes** | Instant switching between **English** and **Türkçe** plus **Dark / Light** theme in **Settings**. Preferences persist automatically. |
+
+### In-App Update Notifications & Publishing New Releases
+
+- **For users:** NFM periodically checks GitHub Releases for new **stable** versions (`vX.Y.Z`, ignoring drafts and pre-releases). When a newer version is published, a subtle notice appears in the bottom status bar with **View release** (opens the GitHub release page in your browser so installation remains your choice) and **Hide this version** buttons.
+- **For maintainers:** Bump `version` in [`Cargo.toml`](Cargo.toml) (e.g. `0.1.2`) and push to `main` (or push a matching `vX.Y.Z` tag). The [`Publish Windows release`](.github/workflows/release.yml) GitHub Actions workflow automatically runs tests, compiles `nfm.exe`, packages `NobodyFileManager-Setup-x64.exe` and `NobodyFileManager-Portable-x64.exe`, generates `SHA256SUMS.txt`, and publishes a GitHub Release.
+
+### Build from Source (Windows)
+
+Install [Rust](https://www.rust-lang.org/tools/install), the Visual Studio C++ build tools, and the [WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/). NFM links `WebView2LoaderStatic.lib` from the [Microsoft.Web.WebView2 NuGet SDK](https://www.nuget.org/packages/Microsoft.Web.WebView2). `build.rs` discovers the SDK automatically in your NuGet package cache, or you can set `WEBVIEW2_SDK_DIR` to its `build/native` folder.
 
 ```powershell
 cargo build --release
 cargo test
 ```
 
-Run `target/release/nfm.exe`. FTP/FTPS and the local HTTPS helper use Python on PATH. The local HTTPS helper also needs Python’s `cryptography` package.
+Run `target/release/nfm.exe`. FTP/FTPS and the local HTTPS helper use Python on `PATH` (local HTTPS also requires Python's `cryptography` package).
 
-### Contribute translations
+### Contribute Translations
 
-Edit [en.json](locales/en.json) and [tr.json](locales/tr.json). See the [translation guide](locales/README.md) for placeholders, tests and how to try translation changes without rebuilding.
+Edit [`locales/en.json`](locales/en.json) and [`locales/tr.json`](locales/tr.json). See the [translation guide](locales/README.md) for placeholder rules, automated checks, and testing translations without rebuilding.
+
+---
+
+<a id="türkçe"></a>
 
 ## Türkçe
 
-**NobodyFileManager (NFM)**, Rust ile yazılmış bir Windows dosya yöneticisidir. Yerel disklerde gezinebilir, FTP dosyalarını yönetebilir ve aynı pencereden web sayfaları açabilirsin.
+**NobodyFileManager (NFM)**, Rust ile (`eframe`/`egui` ve özel OpenGL görsel efektleriyle) geliştirilmiş hızlı ve modern bir Windows dosya yöneticisidir. Yerel dosya gezinme, bölünmüş görünüm, FTP/FTPS sunucu yönetimi, WebView2 web sekmeleri ve pencere içi PowerShell terminalini tek pencerede birleştirir.
 
-- **Dosya gezinme** için sekmeler, bölünmüş görünüm, Hızlı Erişim, arama ve liste, ayrıntı veya simge görünümü.
-- **Dosya yönetimi** için yerinde yeniden adlandırma, çoklu seçim, sürükle-bırak, klasör renkleri ve görsel önizlemeleri.
-- **FTP ve Explicit FTPS** ile alt klasörleri de kapsayan aktarımlar, sunucu yer imleri ve yüklemede çakışma seçenekleri.
-- **WebView2 sekmeleri** ile web yer imleri ve web sunucusunda yayımlanan FTP dosyalarını tarayıcıda açma.
-- **Pencere içi PowerShell** ve yerel HTTPS geliştirme sunucusu.
-- **Türkçe ve İngilizce arayüz** için **Ayarlar → Dil**. NFM seçimi hatırlar.
+<div align="center">
+  <img src="docs/screenshots/nfm-split-tr.png" alt="NobodyFileManager Türkçe Bölünmüş Görünüm" width="100%">
+  <p><em>Türkçe arayüzde yatay/dikey bölünmüş görünüm, bölmelere özel simge/ayrıntı görünümü, özel klasör renkleri ve sekmeler.</em></p>
+</div>
 
-### Windows’ta derleme
+### Windows için İndir
 
-[Rust](https://www.rust-lang.org/tools/install), Visual Studio C++ derleme araçları ve [WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/) kurulu olmalıdır. NFM, [Microsoft.Web.WebView2 NuGet SDK’sındaki](https://www.nuget.org/packages/Microsoft.Web.WebView2) yükleyiciyi bağlar. Derleme betiği SDK’yı NuGet paket önbelleğinde arar. SDK’yı başka bir konuma açtıysan `WEBVIEW2_SDK_DIR` değişkenini paketin `build/native` klasörüne ayarla.
+| Paket | Açıklama | İndirme Bağlantısı |
+| :--- | :--- | :--- |
+| **Kurulabilir Yükleyici (`.exe`)** | Inno Setup 6 tabanlı standart kurulum sihirbazı (`NobodyFileManager-Setup-x64.exe`, Türkçe ve İngilizce kurulum, yönetici izni gerektirmez) | [Kurulum Dosyasını İndir](https://github.com/afatsumert/NobodyFileManager/releases/latest/download/NobodyFileManager-Setup-x64.exe) |
+| **Taşınabilir Sürüm (`.exe`)** | Kurulum gerektirmeyen tek dosya yürütülebilir sürüm (`NobodyFileManager-Portable-x64.exe`) | [Taşınabilir Sürümü İndir](https://github.com/afatsumert/NobodyFileManager/releases/latest/download/NobodyFileManager-Portable-x64.exe) |
+| **SHA-256 Doğrulama** | Her iki dosya için SHA-256 bütünlük özetleri | [`SHA256SUMS.txt` dosyasını gör](https://github.com/afatsumert/NobodyFileManager/releases/latest/download/SHA256SUMS.txt) |
+| **Tüm Sürümler** | Sürüm notları ve geçmiş sürümler | [GitHub Sürüm Sayfası](https://github.com/afatsumert/NobodyFileManager/releases/latest) |
+
+> **Gereksinim:** Windows 10/11 (x64). Web sekmeleri Microsoft Edge WebView2 Runtime kullanır (güncel Windows 10/11 sistemlerinde hazır gelir).
+
+### Diğer Görünümler
+
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/nfm-dark-en.png" alt="Koyu Tema ve Klasör Önizlemeleri" width="100%">
+      <br>
+      <sub><b>Koyu Tema & Klasör Renkleri:</b> Özel klasör renkleri, içerik önizlemeli klasör simgeleri ve gerçek görsel küçük resimleri.</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/nfm-light-en.png" alt="Açık Tema Görünümü" width="100%">
+      <br>
+      <sub><b>Açık Tema:</b> Aydınlık çalışma ortamları için yumuşak geçişli açık renk paleti ve şeffaf menüler.</sub>
+    </td>
+  </tr>
+</table>
+
+### Öne Çıkan Özellikler
+
+| Alan | Yetenekler |
+| :--- | :--- |
+| **Sekmeler ve Bölünmüş Görünüm** | Tek pencerede çoklu sekme, yatay/dikey bölünebilen bölmeler, her bölme için bağımsız görünüm (`Liste`, `Ayrıntılar`, `Simge`) ve sıralama, orta tekerlek ile klasör ve kısayolları hızlıca yeni sekmede açma, çoklu pencere desteği (`Yeni pencerede aç`). |
+| **Dosya İşlemleri ve Görsellik** | Yerinde yeniden adlandırma (`F2` veya yavaş tıklama), alan sürükleyerek çoklu seçim, sürükle-bırak (`Ctrl` ile kopyala, `Shift` ile taşı, sağ tıkla sürüklemede taşıma/kopyalama menüsü), klasör renklendirme ve görsel önizlemeleri. |
+| **FTP ve Explicit FTPS** | DPAPI ile şifrelenmiş sunucu profilleri, alt klasörleriyle toplu aktarım, yükleme çakışma seçenekleri, uzak klasör yer imleri ve FTP dosyalarını WebView2 sekmesinde açma. |
+| **WebView2 Sekmeleri** | Uygulamadan ayrılmadan web sayfalarını ve yayımlanan FTP bağlantılarını açma, web yer imleri yönetimi. |
+| **Dahili PowerShell ve Yerel HTTPS** | Açık klasörde başlayan pencere içi PowerShell terminali ve tek tıkla yerel HTTPS geliştirme sunucusu. |
+| **Türkçe / İngilizce ve Tema** | **Ayarlar** menüsünden anında **Türkçe / English** dil değişimi ve **Koyu / Açık Tema** seçimi; tüm tercihler otomatik kaydedilir. |
+
+### Uygulama İçi Güncelleme Bildirimi ve Yeni Sürüm Yayımlama
+
+- **Kullanıcılar için:** NFM, GitHub Releases üzerinden yeni **kararlı** sürümleri (`vX.Y.Z`) otomatik olarak kontrol eder (taslak ve önizleme sürümleri yok sayılır). Yeni bir sürüm yayımlandığında alt durum çubuğunda **NFM vX.Y.Z yayınlandı** bildirimi görünür; **Sürümü gör** düğmesi tarayıcıda doğrudan GitHub sürüm sayfasını açar, **Bu sürümü gizle** ise o sürüm için bildirimi kapatır. Kurulum tamamen kullanıcının seçimiyle başlar.
+- **Geliştirici için:** Yeni güncelleme yayımlamak için [`Cargo.toml`](Cargo.toml) içindeki `version` değerini artırman (ör. `0.1.2`) ve `main` dalına push etmen yeterlidir. [`Publish Windows release`](.github/workflows/release.yml) iş akışı testleri çalıştırır, `nfm.exe` derler, `NobodyFileManager-Setup-x64.exe` ile `NobodyFileManager-Portable-x64.exe` paketlerini hazırlar ve yeni sürümü otomatik olarak GitHub Releases’e yükler.
+
+### Kaynaktan Derleme (Windows)
+
+[Rust](https://www.rust-lang.org/tools/install), Visual Studio C++ derleme araçları ve [WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/) kurulu olmalıdır. NFM, [Microsoft.Web.WebView2 NuGet SDK](https://www.nuget.org/packages/Microsoft.Web.WebView2) yükleyicisini bağlar. `build.rs` SDK’yı NuGet önbelleğinde otomatik bulur; farklı bir konumdaki SDK için `WEBVIEW2_SDK_DIR` ortam değişkenini `build/native` klasörüne ayarlayabilirsin.
 
 ```powershell
 cargo build --release
 cargo test
 ```
 
-`target/release/nfm.exe` dosyasını çalıştır. FTP/FTPS ve yerel HTTPS özelliği için Python PATH üzerinde olmalıdır. Yerel HTTPS ayrıca Python’un `cryptography` paketini kullanır.
+Çıktı olarak `target/release/nfm.exe` dosyasını çalıştır. FTP/FTPS ve yerel HTTPS yardımcısı için Python `PATH` üzerinde olmalıdır (yerel HTTPS ayrıca Python `cryptography` paketini kullanır).
 
-### Çeviriye katkı
+### Çeviriye Katkı
 
-[tr.json](locales/tr.json) ve [en.json](locales/en.json) dosyalarını düzenleyebilirsin. Yer tutucular, testler ve derlemeden çeviri deneme adımları [çeviri rehberinde](locales/README.md) yer alıyor.
+[`locales/tr.json`](locales/tr.json) ve [`locales/en.json`](locales/en.json) dosyalarını düzenleyebilirsin. Yer tutucu kuralları, otomatik doğrulama testleri ve derlemeden çeviri deneme adımları [çeviri rehberinde](locales/README.md) yer alır.
 
-## Third-party icons / Üçüncü taraf simgeler
+---
 
-The included Lucide icons retain their original license. / Lucide simgeleri kendi lisanslarıyla dağıtılır. [Lucide license / Lucide lisansı](assets/lucide/LICENSE)
+## Third-Party Icons / Üçüncü Taraf Simgeler
+
+The included Lucide icons retain their original license. / Dahil edilen Lucide simgeleri kendi lisanslarıyla dağıtılır. [Lucide license / Lucide lisansı](assets/lucide/LICENSE)

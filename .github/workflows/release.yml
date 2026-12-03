@@ -7,6 +7,7 @@ on:
     paths:
       - Cargo.toml
       - .github/workflows/release.yml
+      - installer/setup.iss
   workflow_dispatch:
 
 permissions:
@@ -26,6 +27,8 @@ jobs:
       GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
 
       - name: Read version
         id: version
@@ -48,21 +51,40 @@ jobs:
       - name: Install build dependencies
         if: steps.version.outputs.publish == 'true'
         run: |
-          rustup update stable
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $sdk = Join-Path $env:RUNNER_TEMP 'nfm-sdk'
-          nuget install Microsoft.Web.WebView2 -Version 1.0.864.35 -OutputDirectory $sdk -NonInteractive
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          "WEBVIEW2_SDK_DIR=$sdk/Microsoft.Web.WebView2.1.0.864.35/build/native" >> $env:GITHUB_ENV
-          choco install innosetup --version=6.4.3 --yes --no-progress
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $ErrorActionPreference = 'Stop'
+          $sdk = Join-Path $env:RUNNER_TEMP 'nfm-webview2-sdk'
+          New-Item -ItemType Directory -Force -Path $sdk | Out-Null
+          $nupkg = Join-Path $sdk 'webview2.zip'
+          Invoke-WebRequest -Uri 'https://api.nuget.org/v3-flatcontainer/microsoft.web.webview2/1.0.864.35/microsoft.web.webview2.1.0.864.35.nupkg' -OutFile $nupkg
+          Expand-Archive -Path $nupkg -DestinationPath $sdk -Force
+          $native = Join-Path $sdk 'build/native'
+          if (-not (Test-Path (Join-Path $native 'include/WebView2.h'))) { throw 'WebView2.h bulunamadi' }
+          if (-not (Test-Path (Join-Path $native 'x64/WebView2LoaderStatic.lib'))) { throw 'WebView2LoaderStatic.lib bulunamadi' }
+          "WEBVIEW2_SDK_DIR=$native" >> $env:GITHUB_ENV
+
+          $iscc = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'
+          if (-not (Test-Path $iscc)) {
+            $cmd = Get-Command iscc -ErrorAction SilentlyContinue
+            if ($cmd) { $iscc = $cmd.Source }
+          }
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup --yes --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $iscc = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'
+            if (-not (Test-Path $iscc)) {
+              $cmd = Get-Command iscc -ErrorAction SilentlyContinue
+              if ($cmd) { $iscc = $cmd.Source }
+            }
+          }
+          if (-not (Test-Path $iscc)) { throw 'ISCC.exe bulunamadi' }
+          "ISCC_PATH=$iscc" >> $env:GITHUB_ENV
 
       - name: Test and build
         if: steps.version.outputs.publish == 'true'
         run: |
-          cargo +stable test --locked --release -- --test-threads=1
+          cargo test --locked --release -- --test-threads=1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo +stable build --locked --release
+          cargo build --locked --release
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Package installer
@@ -70,10 +92,10 @@ jobs:
         env:
           APP_VERSION: ${{ steps.version.outputs.version }}
         run: |
-          $iscc = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6/ISCC.exe'
-          & $iscc "/DAppVersion=$env:APP_VERSION" installer/setup.iss
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          & $env:ISCC_PATH "/DAppVersion=$env:APP_VERSION" installer/setup.iss
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Copy-Item target/release/nfm.exe dist/NobodyFileManager-Portable-x64.exe
+          Copy-Item target/release/nfm.exe dist/NobodyFileManager-Portable-x64.exe -Force
           Get-ChildItem dist/*.exe | ForEach-Object {
             $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
             "$hash  $($_.Name)"

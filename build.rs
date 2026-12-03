@@ -173,7 +173,7 @@ fn write_resource(out: &mut Vec<u8>, type_id: u16, name_id: u16, data: &[u8]) {
     out.extend_from_slice(&0_u32.to_le_bytes());
     out.extend_from_slice(&0_u32.to_le_bytes());
     out.extend_from_slice(data);
-    while !out.len().is_multiple_of(4) {
+    while out.len() % 4 != 0 {
         out.push(0);
     }
 }
