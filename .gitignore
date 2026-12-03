@@ -1,0 +1,5 @@
+/target/
+/.sdk/
+__pycache__/
+*.py[cod]
+.env

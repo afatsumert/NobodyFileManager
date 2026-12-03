@@ -1,0 +1,65 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
+     width="440" height="440" viewBox="0 0 440 440">
+  <defs>
+    <path id="front" d="M48 96 H199 C217 96 226 105 238 119 L253 138 Q265 150 281 150 H392 C410 150 422 163 419 180 L406 311 C404 328 393 340 376 340 H64 C47 340 37 330 35 313 L20 126 C18 109 30 96 48 96 Z"/>
+    <clipPath id="face"><use xlink:href="#front"/></clipPath>
+    <g id="papers">
+      <g transform="translate(88 46) rotate(-7.5 92 120)">
+        <rect width="184" height="240" rx="20" fill="url(#paper)" stroke="#ffffff" stroke-opacity=".85" stroke-width="2"/>
+        <rect x="24" y="30" width="126" height="12" rx="6" fill="#9bc2eb" opacity=".55"/>
+        <path d="M28 70h114 M28 92h82 M28 114h108" fill="none" stroke="#9ab0c7" stroke-opacity=".65" stroke-width="6.5" stroke-linecap="round"/>
+      </g>
+      <g transform="translate(174 58) rotate(7 88 120)">
+        <rect width="176" height="240" rx="20" fill="url(#paper)" stroke="#ffffff" stroke-opacity=".9" stroke-width="2"/>
+        <rect x="22" y="30" width="122" height="12" rx="6" fill="#84b8eb" opacity=".65"/>
+        <path d="M26 70h110 M26 92h78 M26 114h104 M26 136h88" fill="none" stroke="#8ea6bf" stroke-opacity=".7" stroke-width="6.5" stroke-linecap="round"/>
+      </g>
+    </g>
+    <linearGradient id="back" x2="0" y2="1">
+      <stop offset="0" stop-color="#6fa9de"/>
+      <stop offset=".16" stop-color="#467cb5"/>
+      <stop offset="1" stop-color="#2e588a"/>
+    </linearGradient>
+    <linearGradient id="face-base" x2="0" y2="1">
+      <stop offset="0" stop-color="#a6d4fa"/>
+      <stop offset=".52" stop-color="#64a4de"/>
+      <stop offset="1" stop-color="#3e77b2"/>
+    </linearGradient>
+    <linearGradient id="frost" gradientUnits="userSpaceOnUse" x1="0" y1="96" x2="0" y2="341">
+      <stop offset="0" stop-color="white" stop-opacity=".75"/>
+      <stop offset=".36" stop-color="white" stop-opacity=".62"/>
+      <stop offset=".75" stop-color="white" stop-opacity=".40"/>
+      <stop offset="1" stop-color="white" stop-opacity=".06"/>
+    </linearGradient>
+    <linearGradient id="sides">
+      <stop offset="0" stop-color="#0a1929" stop-opacity=".22"/>
+      <stop offset=".18" stop-color="#0a1929" stop-opacity="0"/>
+      <stop offset=".82" stop-color="#0a1929" stop-opacity="0"/>
+      <stop offset="1" stop-color="#0a1929" stop-opacity=".22"/>
+    </linearGradient>
+    <linearGradient id="paper" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="1" stop-color="#e3ebf3"/>
+    </linearGradient>
+    <mask id="transmission" maskUnits="userSpaceOnUse" x="0" y="96" width="440" height="245">
+      <rect x="0" y="96" width="440" height="245" fill="url(#frost)"/>
+    </mask>
+    <filter id="diffusion" filterUnits="userSpaceOnUse" x="0" y="0" width="440" height="370" color-interpolation-filters="sRGB">
+      <feGaussianBlur stdDeviation="7.5"/>
+    </filter>
+    <filter id="shadow" filterUnits="userSpaceOnUse" x="0" y="0" width="440" height="380">
+      <feGaussianBlur stdDeviation="12"/>
+    </filter>
+  </defs>
+  <g transform="translate(0 35)">
+    <rect x="38" y="72" width="368" height="274" rx="36" fill="#061220" opacity=".42" filter="url(#shadow)"/>
+    <rect x="40" y="34" width="360" height="284" rx="30" fill="url(#back)"/>
+    <use xlink:href="#papers"/>
+    <use xlink:href="#front" fill="url(#face-base)"/>
+    <g clip-path="url(#face)">
+      <g mask="url(#transmission)"><g filter="url(#diffusion)"><use xlink:href="#papers"/></g></g>
+      <rect x="20" y="96" width="400" height="244" fill="url(#sides)"/>
+      <use xlink:href="#front" fill="none" stroke="#ffffff" stroke-opacity=".55" stroke-width="3.2"/>
+    </g>
+  </g>
+</svg>
