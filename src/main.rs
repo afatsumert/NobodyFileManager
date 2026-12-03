@@ -230,7 +230,6 @@ struct Nfm {
     places: Vec<(String, PathBuf)>,
     favorites: Vec<PathBuf>,
     web_bookmarks: Vec<web::Bookmark>,
-    web_bookmarks_collapsed: bool,
     ftp_servers: Vec<ftp::Profile>,
     ftp_editor: Option<ftp::Editor>,
     ftp_hover_popup: Option<FtpHoverPopup>,
@@ -378,7 +377,6 @@ impl Nfm {
             places,
             favorites,
             web_bookmarks,
-            web_bookmarks_collapsed: false,
             ftp_servers,
             ftp_editor: None,
             ftp_hover_popup: None,
@@ -1063,30 +1061,30 @@ impl Nfm {
     }
 
     fn web_bookmarks_sidebar(&mut self, ui: &mut Ui, compact: bool) {
-        let tab = &self.tabs[self.active];
-        let is_web = |pane: &Tab| pane.web.is_some() && !pane.picker;
-        let target = if is_web(tab.active_pane()) {
-            Some(tab.active_pane().id)
-        } else if is_web(tab) {
-            Some(tab.id)
-        } else {
-            tab.split.as_ref().filter(|split| is_web(&split.secondary)).map(|split| split.secondary.id)
-        };
-        let Some(target) = target else { return };
+        let target = active_web_bookmark_target(&self.tabs[self.active]);
         if !compact {
-            section_header(ui, tr("web_bookmarks"), &mut self.web_bookmarks_collapsed);
-            if self.web_bookmarks_collapsed { return; }
+            section_header(ui, tr("web_bookmarks"), &mut self.display.web_bookmarks_collapsed);
+            if self.display.web_bookmarks_collapsed {
+                ui.add_space(6.0);
+                return;
+            }
             if self.web_bookmarks.is_empty() {
                 ui.weak(tr("use_the_bookmark_button_by_the_web_address_bar_to_save_a_page"));
             }
         }
         let mut open = None;
+        let mut open_new_tab = None;
         let mut remove = None;
         for bookmark in &self.web_bookmarks {
             ui.push_id(&bookmark.url, |ui| {
                 let row = icons::bookmark(ui, &bookmark.title, compact, &bookmark.url, ui.available_width(), false);
                 if row.clicked() { open = Some(bookmark.url.clone()); }
+                if row.middle_clicked() { open_new_tab = Some(bookmark.url.clone()); }
                 glass::context_menu(&row, |ui| {
+                    if icons::menu_item(ui, Icon::Tab, tr("open_in_new_tab"), "", true).clicked() {
+                        open_new_tab = Some(bookmark.url.clone());
+                        ui.close_menu();
+                    }
                     if icons::menu_item(ui, Icon::Delete, tr("remove_web_bookmark"), "", true).clicked() {
                         remove = Some(bookmark.clone());
                         ui.close_menu();
@@ -1095,22 +1093,37 @@ impl Nfm {
             });
         }
         if let Some(bookmark) = remove { self.toggle_web_bookmark(bookmark); }
-        if let Some(address) = open {
-            let tab = &mut self.tabs[self.active];
-            let web = if tab.id == target {
-                if let Some(split) = &mut tab.split { split.active = ActivePane::Primary; }
-                tab.web.as_mut()
-            } else {
-                tab.split.as_mut().and_then(|split| {
-                    split.active = ActivePane::Secondary;
-                    split.secondary.web.as_mut()
-                })
-            };
-            if let Some(web) = web {
+        if let Some(address) = open_new_tab {
+            self.new_web_tab();
+            if let Some(web) = &mut self.tabs[self.active].web {
                 web.open_url(self.window.get(), self.settings.as_deref(), &address);
             }
+        } else if let Some(address) = open {
+            if let Some(target_id) = target {
+                let tab = &mut self.tabs[self.active];
+                let web = if tab.id == target_id {
+                    if let Some(split) = &mut tab.split { split.active = ActivePane::Primary; }
+                    tab.web.as_mut()
+                } else {
+                    tab.split.as_mut().and_then(|split| {
+                        split.active = ActivePane::Secondary;
+                        split.secondary.web.as_mut()
+                    })
+                };
+                if let Some(web) = web {
+                    web.open_url(self.window.get(), self.settings.as_deref(), &address);
+                }
+            } else {
+                // Dosya sekmesi açıkken yer imine tıklanınca bağlantı yeni web sekmesinde açılır.
+                self.new_web_tab();
+                if let Some(web) = &mut self.tabs[self.active].web {
+                    web.open_url(self.window.get(), self.settings.as_deref(), &address);
+                }
+            }
         }
-        ui.add_space(6.0);
+        if !compact || !self.web_bookmarks.is_empty() {
+            ui.add_space(6.0);
+        }
     }
 
     fn sidebar(&mut self, ui: &mut Ui) {
@@ -1371,14 +1384,10 @@ impl Nfm {
 
             ui.add_space(10.0);
             if !compact {
-                ui.horizontal(|ui| {
-                    section_header(ui, tr("ftp_servers"), &mut self.display.ftp_collapsed);
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if icons::button(ui, Icon::Add, tr("add_ftp_server"), None, true, false).clicked() {
-                            self.ftp_editor = Some(ftp::Editor::new(None));
-                        }
-                    });
-                });
+                let (_, _, add_clicked) = ftp_header_row(ui, &mut self.display.ftp_collapsed);
+                if add_clicked {
+                    self.ftp_editor = Some(ftp::Editor::new(None));
+                }
             } else if icons::button(ui, Icon::Add, tr("add_ftp_server"), None, true, false).clicked() {
                 self.ftp_editor = Some(ftp::Editor::new(None));
             }
@@ -2868,6 +2877,38 @@ impl Tab {
             });
         }
     }
+}
+
+// Etkin sekmede veya bölünmüş bölmede açık bir web görünümü varsa hedef bölme kimliğini döndürür.
+fn active_web_bookmark_target(tab: &Tab) -> Option<u64> {
+    let is_web = |pane: &Tab| pane.web.is_some() && !pane.picker;
+    if is_web(tab.active_pane()) {
+        Some(tab.active_pane().id)
+    } else if is_web(tab) {
+        Some(tab.id)
+    } else {
+        tab.split.as_ref().filter(|split| is_web(&split.secondary)).map(|split| split.secondary.id)
+    }
+}
+
+// Başlık yazısı ile sağdaki "+" butonunun aynı dikey merkezde hizalanması için sabit satır yüksekliği kullanır.
+fn ftp_header_row(ui: &mut Ui, collapsed: &mut bool) -> (Rect, Rect, bool) {
+    let mut header_rect = Rect::NOTHING;
+    let mut button_rect = Rect::NOTHING;
+    let mut add_clicked = false;
+    ui.allocate_ui_with_layout(
+        vec2(ui.available_width(), 27.0),
+        Layout::left_to_right(Align::Center),
+        |ui| {
+            header_rect = ui.scope(|ui| section_header(ui, tr("ftp_servers"), collapsed)).response.rect;
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let button = icons::button(ui, Icon::Add, tr("add_ftp_server"), None, true, false);
+                button_rect = button.rect;
+                add_clicked = button.clicked();
+            });
+        },
+    );
+    (header_rect, button_rect, add_clicked)
 }
 
 // Sol panel bölüm başlıklarını açık/kapalı duruma göre ayrı vektör ikonlarla çizer.
@@ -5029,5 +5070,41 @@ mod file_panel_tests {
             pressed: false, modifiers: egui::Modifiers::NONE,
         }]);
         assert!(file_cmd.is_none());
+    }
+
+    #[test]
+    fn ftp_header_and_add_button_share_vertical_center() {
+        let ctx = egui::Context::default();
+        let mut collapsed = false;
+        let mut header_rect = Rect::NOTHING;
+        let mut button_rect = Rect::NOTHING;
+
+        let _ = ctx.run(egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(260.0, 120.0))),
+            ..Default::default()
+        }, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                (header_rect, button_rect, _) = ftp_header_row(ui, &mut collapsed);
+            });
+        });
+
+        assert!((header_rect.center().y - button_rect.center().y).abs() <= 0.5);
+    }
+
+    #[test]
+    fn web_bookmarks_sidebar_target_resolution_handles_file_and_web_tabs() {
+        let dir = tempfile::tempdir().unwrap();
+        let file_tab = Tab::new(10, Some(dir.path().to_path_buf()), false);
+        assert_eq!(active_web_bookmark_target(&file_tab), None);
+
+        let mut web_tab = Tab::new(20, None, false);
+        web_tab.web = Some(web::Tab::new());
+        assert_eq!(active_web_bookmark_target(&web_tab), Some(20));
+
+        let mut split_tab = Tab::new(30, Some(dir.path().to_path_buf()), false);
+        let mut secondary = Tab::new(31, None, false);
+        secondary.web = Some(web::Tab::new());
+        split_tab.open_split_with(secondary);
+        assert_eq!(active_web_bookmark_target(&split_tab), Some(31));
     }
 }

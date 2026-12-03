@@ -243,6 +243,7 @@ pub struct DisplayOptions {
     pub single_line_names: bool,
     pub icon_size: u16,
     pub sidebar_collapsed: bool,
+    pub web_bookmarks_collapsed: bool,
     pub favorites_collapsed: bool,
     pub places_collapsed: bool,
     pub ftp_collapsed: bool,
@@ -261,7 +262,7 @@ impl Default for DisplayOptions {
             dismissed_update: None,
             show_extensions: true, show_hidden: false, single_line_names: true,
             icon_size: DEFAULT_ICON, sidebar_collapsed: false,
-            favorites_collapsed: false, places_collapsed: false, ftp_collapsed: false,
+            web_bookmarks_collapsed: false, favorites_collapsed: false, places_collapsed: false, ftp_collapsed: false,
             light_theme: false, startup_path: String::new(),
             detail_columns: DetailColumn::DEFAULT_ORDER.to_vec(),
             detail_widths: BTreeMap::new(),
@@ -359,6 +360,7 @@ impl DisplayOptions {
                 bounded_u16("icon_size", MIN_ICON, MAX_ICON, defaults.icon_size)
             },
             sidebar_collapsed: saved["sidebar_collapsed"].as_bool().unwrap_or(defaults.sidebar_collapsed),
+            web_bookmarks_collapsed: saved["web_bookmarks_collapsed"].as_bool().unwrap_or(defaults.web_bookmarks_collapsed),
             favorites_collapsed: saved["favorites_collapsed"].as_bool().unwrap_or(defaults.favorites_collapsed),
             places_collapsed: saved["places_collapsed"].as_bool().unwrap_or(defaults.places_collapsed),
             ftp_collapsed: saved["ftp_collapsed"].as_bool().unwrap_or(defaults.ftp_collapsed),
@@ -390,6 +392,7 @@ impl DisplayOptions {
             "icon_size": self.icon_size,
             "layout_version": 1,
             "sidebar_collapsed": self.sidebar_collapsed,
+            "web_bookmarks_collapsed": self.web_bookmarks_collapsed,
             "favorites_collapsed": self.favorites_collapsed,
             "places_collapsed": self.places_collapsed,
             "ftp_collapsed": self.ftp_collapsed,
@@ -424,17 +427,19 @@ impl DisplayOptions {
                 });
                 ui.separator();
 
+                ui.label(RichText::new(tr("language")).size(12.0).color(theme::muted(ui)));
                 ui.horizontal(|ui| {
-                    ui.label(tr("language"));
-                    egui::ComboBox::from_id_salt("application-language")
-                        .selected_text(match self.language {
-                            crate::i18n::Language::Turkish => "Türkçe",
-                            crate::i18n::Language::English => "English",
-                        })
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut self.language, crate::i18n::Language::Turkish, "Türkçe");
-                            ui.selectable_value(&mut self.language, crate::i18n::Language::English, "English");
-                        });
+                    let gap = ui.spacing().item_spacing.x;
+                    let width = ((ui.available_width() - gap) / 2.0).max(1.0);
+                    // Açılır liste (ComboBox) üstteki Ayarlar popup'ını kapattığı için dil seçimi segment butonlarıyla yapılır.
+                    for (option, label) in [
+                        (crate::i18n::Language::Turkish, "Türkçe"),
+                        (crate::i18n::Language::English, "English"),
+                    ] {
+                        if glass::segment_button(ui, label, self.language == option, width).clicked() {
+                            self.language = option;
+                        }
+                    }
                 });
                 ui.separator();
 
@@ -523,7 +528,7 @@ mod tests {
             dismissed_update: Some("v0.1.0".into()),
             show_extensions: false, show_hidden: true, single_line_names: false,
             icon_size: 224, sidebar_collapsed: true,
-            favorites_collapsed: true, places_collapsed: true, ftp_collapsed: true,
+            web_bookmarks_collapsed: true, favorites_collapsed: true, places_collapsed: true, ftp_collapsed: true,
             light_theme: true, startup_path: r"C:\Projeler".into(),
             detail_columns: vec![DetailColumn::Created, DetailColumn::Name, DetailColumn::Size],
             detail_widths,
@@ -591,5 +596,62 @@ mod tests {
         options.reset_detail_columns();
         assert_eq!(options.detail_columns, DetailColumn::DEFAULT_ORDER);
         assert!(options.detail_widths.is_empty());
+    }
+
+    fn text_position(shape: &egui::Shape, text: &str) -> Option<egui::Pos2> {
+        match shape {
+            egui::Shape::Text(shape) if shape.galley.text() == text => Some(shape.pos),
+            egui::Shape::Vec(shapes) => shapes.iter().find_map(|shape| text_position(shape, text)),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn language_switch_keeps_settings_popup_open() {
+        let ctx = egui::Context::default();
+        let mut options = DisplayOptions::default();
+        assert_eq!(options.language, crate::i18n::Language::Turkish);
+        let mut view = View::Grid;
+        let menu_id = Id::new("display-settings");
+        ctx.memory_mut(|memory| memory.open_popup(menu_id));
+
+        let mut run = |time, events| {
+            ctx.run(egui::RawInput {
+                time: Some(time),
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 760.0))),
+                events,
+                ..Default::default()
+            }, |ctx| {
+                egui::TopBottomPanel::bottom("settings-test-footer").show(ctx, |ui| {
+                    let button = ui.button("Ayarlar");
+                    options.menu(ui, &button, &mut view, None);
+                });
+            })
+        };
+
+        let _ = run(0.0, Vec::new());
+        let initial = run(0.05, Vec::new());
+        let english_pos = initial.shapes.iter()
+            .find_map(|s| text_position(&s.shape, "English"))
+            .expect("English dil düğmesi bulunamadı") + vec2(4.0, 4.0);
+
+        let _ = run(0.1, vec![
+            egui::Event::PointerMoved(english_pos),
+            egui::Event::PointerButton {
+                pos: english_pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        let _ = run(0.15, vec![egui::Event::PointerButton {
+            pos: english_pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+
+        assert_eq!(options.language, crate::i18n::Language::English);
+        assert!(ctx.memory(|memory| memory.is_popup_open(menu_id)));
     }
 }
