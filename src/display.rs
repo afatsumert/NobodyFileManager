@@ -237,6 +237,7 @@ pub fn step_zoom(view: &mut View, icon_size: &mut u16, steps: i32) -> bool {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DisplayOptions {
     pub language: crate::i18n::Language,
+    pub dismissed_update: Option<String>,
     pub show_extensions: bool,
     pub show_hidden: bool,
     pub single_line_names: bool,
@@ -257,6 +258,7 @@ impl Default for DisplayOptions {
     fn default() -> Self {
         Self {
             language: crate::i18n::Language::default(),
+            dismissed_update: None,
             show_extensions: true, show_hidden: false, single_line_names: true,
             icon_size: DEFAULT_ICON, sidebar_collapsed: false,
             favorites_collapsed: false, places_collapsed: false, ftp_collapsed: false,
@@ -346,6 +348,7 @@ impl DisplayOptions {
             }
         }
         Ok(Self {
+            dismissed_update: saved["dismissed_update"].as_str().map(str::to_owned),
             language: saved["language"].as_str().map(crate::i18n::Language::from_code).unwrap_or_default(),
             show_extensions: saved["show_extensions"].as_bool().unwrap_or(defaults.show_extensions),
             show_hidden: saved["show_hidden"].as_bool().unwrap_or(defaults.show_hidden),
@@ -380,6 +383,7 @@ impl DisplayOptions {
             .collect();
         serde_json::to_writer_pretty(file.as_file_mut(), &serde_json::json!({
             "language": self.language.code(),
+            "dismissed_update": self.dismissed_update,
             "show_extensions": self.show_extensions,
             "show_hidden": self.show_hidden,
             "single_line_names": self.single_line_names,
@@ -516,6 +520,7 @@ mod tests {
         detail_widths.insert(DetailColumn::Created, 175);
         let saved = DisplayOptions {
             language: crate::i18n::Language::English,
+            dismissed_update: Some("v0.1.0".into()),
             show_extensions: false, show_hidden: true, single_line_names: false,
             icon_size: 224, sidebar_collapsed: true,
             favorites_collapsed: true, places_collapsed: true, ftp_collapsed: true,

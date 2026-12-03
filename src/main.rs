@@ -25,6 +25,7 @@ mod shortcuts;
 mod terminal;
 mod theme;
 mod web;
+mod updates;
 
 use crate::i18n::{text as tr, interpolate as trf};
 use address_bar::AddressBar;
@@ -243,6 +244,7 @@ struct Nfm {
     zoom_wheel: f32,
     folder_previews: FolderPreviews,
     image_previews: ImagePreviews,
+    updates: updates::Checker,
     folder_colors: FolderColors,
     color_dialog: Option<ColorDialog>,
     operation: Option<file_ops::Pending>,
@@ -390,6 +392,7 @@ impl Nfm {
             zoom_wheel: 0.0,
             folder_previews: FolderPreviews::new(&cc.egui_ctx),
             image_previews: ImagePreviews::new(&cc.egui_ctx),
+            updates: updates::Checker::default(),
             folder_colors,
             color_dialog: None,
             operation: None,
@@ -3934,6 +3937,7 @@ impl eframe::App for Nfm {
             self.handle_zoom_wheel(ctx);
         }
         self.poll_operation();
+        self.updates.poll(ctx);
         self.folder_previews.begin_frame();
         self.image_previews.begin_frame(ctx);
         let mut pending_actions = Vec::new();
@@ -3966,6 +3970,7 @@ impl eframe::App for Nfm {
             ui.set_min_height(ui.spacing().interact_size.y);
             self.tabs[self.active].active_pane_mut().status(ui, &mut self.settings_error,
                 self.operation.as_ref(), &mut self.operation_notice);
+            self.updates.notice(ui, &mut self.display.dismissed_update);
         });
         egui::TopBottomPanel::top("tabs-strip").show_separator_line(false).frame(
             panel_surface(surfaces.tabs, egui::Margin::symmetric(14, 5), 12)
