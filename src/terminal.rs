@@ -241,16 +241,12 @@ impl Session {
         ui.horizontal(|ui| {
             let status = self.https.as_ref().map(https::Server::status);
             let running = matches!(status, Some(https::Status::Starting | https::Status::Ready(_)));
-            let label = if running { tr("stop_https") } else { tr("python_https") };
-            let (accent, fill) = if ui.visuals().dark_mode {
-                (Color32::from_rgb(184, 218, 232), Color32::from_rgb(44, 62, 69))
+            let (icon, label) = if running {
+                (crate::icons::Icon::Close, tr("stop_local_server"))
             } else {
-                (Color32::from_rgb(28, 75, 99), Color32::from_rgb(217, 234, 242))
+                (crate::icons::Icon::Server, tr("start_a_local_https_server_in_the_terminal_s_current_folder"))
             };
-            let action = egui::Button::new(RichText::new(label).color(accent).strong())
-                .fill(fill).stroke(egui::Stroke::NONE);
-            if ui.add(action).on_hover_text(if running { tr("stop_local_server") }
-                else { tr("start_a_local_https_server_in_the_terminal_s_current_folder") }).clicked()
+            if crate::icons::toggle(ui, icon, label, true, running, 17.0).clicked()
             {
                 self.https = None;
                 self.https_error = None;

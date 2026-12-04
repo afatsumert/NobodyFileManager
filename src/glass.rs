@@ -4,6 +4,19 @@ use eframe::egui::{
 };
 
 const MENU_RADIUS: u8 = 11;
+const CONTEXT_MENU_PASS_KEY: &str = "glass-context-menu-pass";
+
+// Geçerli geçişte bir bağlam menüsünün açık olduğunu işaretler; böylece WebView2 menüyü kırpmaz.
+fn mark_context_menu_open(ctx: &egui::Context) {
+    let pass = ctx.cumulative_pass_nr();
+    ctx.data_mut(|data| data.insert_temp(Id::new(CONTEXT_MENU_PASS_KEY), pass));
+}
+
+// Geçerli geçişte glass::context_menu ile açılmış bir sağ tık menüsü olup olmadığını döndürür.
+pub fn is_context_menu_open(ctx: &egui::Context) -> bool {
+    let pass = ctx.cumulative_pass_nr();
+    ctx.data(|data| data.get_temp::<u64>(Id::new(CONTEXT_MENU_PASS_KEY))) == Some(pass)
+}
 
 pub fn menu_visuals(visuals: &mut egui::Visuals) {
     visuals.window_fill = Color32::from_gray(if visuals.dark_mode { 50 } else { 248 });
@@ -26,11 +39,15 @@ pub fn context_menu(response: &Response, contents: impl FnOnce(&mut Ui)) {
     if !response.secondary_clicked() && !response.context_menu_opened() {
         return;
     }
-    // The built-in context menu creates its outer Frame from the context's style.
+    // Yerleşik bağlam menüsü dış çerçevesini bağlam stilinden alır.
     let original = response.ctx.style();
     response.ctx.style_mut(context_menu_style);
     response.context_menu(|ui| menu(ui, contents));
     response.ctx.set_style(original);
+    // Kilit çakışmasını önlemek için bağlam menüsü işareti menü kapanışı dışında yazılır.
+    if response.context_menu_opened() {
+        mark_context_menu_open(&response.ctx);
+    }
 }
 
 fn context_menu_style(style: &mut egui::Style) {
@@ -383,5 +400,91 @@ mod tests {
         ];
         assert!(a > 200);
         assert!(b > r);
+    }
+
+    #[test]
+    fn glass_context_menu_reports_open_state_for_webview_hiding() {
+        let ctx = egui::Context::default();
+        let run = |time: f64, events: Vec<egui::Event>| {
+            let mut pos = egui::Pos2::ZERO;
+            let mut open = false;
+            let _ = ctx.run(
+                egui::RawInput {
+                    time: Some(time),
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 300.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let resp = ui.button("Yer imi");
+                        pos = resp.rect.center();
+                        context_menu(&resp, |ui| {
+                            let _ = ui.button("Yeni sekmede aç");
+                        });
+                    });
+                    open = is_context_menu_open(ctx);
+                },
+            );
+            (open, pos)
+        };
+
+        let (open_initial, trigger_pos) = run(0.0, Vec::new());
+        assert!(!open_initial);
+        let _ = run(
+            0.1,
+            vec![
+                egui::Event::PointerMoved(trigger_pos),
+                egui::Event::PointerButton {
+                    pos: trigger_pos,
+                    button: egui::PointerButton::Secondary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        assert!(
+            run(
+                0.2,
+                vec![
+                    egui::Event::PointerMoved(trigger_pos),
+                    egui::Event::PointerButton {
+                        pos: trigger_pos,
+                        button: egui::PointerButton::Secondary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            )
+            .0
+        );
+        assert!(run(0.3, Vec::new()).0);
+        let _ = run(
+            0.4,
+            vec![
+                egui::Event::PointerMoved(pos2(360.0, 260.0)),
+                egui::Event::PointerButton {
+                    pos: pos2(360.0, 260.0),
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        assert!(
+            !run(
+                0.5,
+                vec![
+                    egui::Event::PointerMoved(pos2(360.0, 260.0)),
+                    egui::Event::PointerButton {
+                        pos: pos2(360.0, 260.0),
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            )
+            .0
+        );
     }
 }

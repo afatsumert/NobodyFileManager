@@ -243,6 +243,7 @@ pub struct DisplayOptions {
     pub single_line_names: bool,
     pub icon_size: u16,
     pub sidebar_collapsed: bool,
+    pub details_pane: bool,
     pub web_bookmarks_collapsed: bool,
     pub favorites_collapsed: bool,
     pub places_collapsed: bool,
@@ -262,6 +263,7 @@ impl Default for DisplayOptions {
             dismissed_update: None,
             show_extensions: true, show_hidden: false, single_line_names: true,
             icon_size: DEFAULT_ICON, sidebar_collapsed: false,
+            details_pane: false,
             web_bookmarks_collapsed: false, favorites_collapsed: false, places_collapsed: false, ftp_collapsed: false,
             light_theme: false, startup_path: String::new(),
             detail_columns: DetailColumn::DEFAULT_ORDER.to_vec(),
@@ -360,6 +362,7 @@ impl DisplayOptions {
                 bounded_u16("icon_size", MIN_ICON, MAX_ICON, defaults.icon_size)
             },
             sidebar_collapsed: saved["sidebar_collapsed"].as_bool().unwrap_or(defaults.sidebar_collapsed),
+            details_pane: saved["details_pane"].as_bool().unwrap_or(defaults.details_pane),
             web_bookmarks_collapsed: saved["web_bookmarks_collapsed"].as_bool().unwrap_or(defaults.web_bookmarks_collapsed),
             favorites_collapsed: saved["favorites_collapsed"].as_bool().unwrap_or(defaults.favorites_collapsed),
             places_collapsed: saved["places_collapsed"].as_bool().unwrap_or(defaults.places_collapsed),
@@ -392,6 +395,7 @@ impl DisplayOptions {
             "icon_size": self.icon_size,
             "layout_version": 1,
             "sidebar_collapsed": self.sidebar_collapsed,
+            "details_pane": self.details_pane,
             "web_bookmarks_collapsed": self.web_bookmarks_collapsed,
             "favorites_collapsed": self.favorites_collapsed,
             "places_collapsed": self.places_collapsed,
@@ -489,12 +493,12 @@ impl DisplayOptions {
                         .hint_text(tr("default_home_folder")),
                 );
                 ui.horizontal(|ui| {
-                    if glass::secondary_button(ui, tr("current_folder"), current_folder.is_some()).clicked()
+                    if icons::button(ui, Icon::Folder, tr("current_folder"), None, current_folder.is_some(), false).clicked()
                         && let Some(folder) = current_folder
                     {
                         self.startup_path = folder.display().to_string();
                     }
-                    if glass::secondary_button(ui, tr("default"), !self.startup_path.trim().is_empty()).clicked() {
+                    if icons::button(ui, Icon::Home, tr("default_home_folder"), None, !self.startup_path.trim().is_empty(), false).clicked() {
                         self.startup_path.clear();
                     }
                 });
@@ -528,6 +532,7 @@ mod tests {
             dismissed_update: Some("v0.1.0".into()),
             show_extensions: false, show_hidden: true, single_line_names: false,
             icon_size: 224, sidebar_collapsed: true,
+            details_pane: true,
             web_bookmarks_collapsed: true, favorites_collapsed: true, places_collapsed: true, ftp_collapsed: true,
             light_theme: true, startup_path: r"C:\Projeler".into(),
             detail_columns: vec![DetailColumn::Created, DetailColumn::Name, DetailColumn::Size],

@@ -78,10 +78,10 @@ impl Checker {
         if dismissed.as_ref() == Some(tag) { return; }
         ui.horizontal(|ui| {
             ui.label(crate::i18n::interpolate("update_available", &[("version", tag.clone())]));
-            if ui.small_button(crate::i18n::text("update_open_release")).clicked() {
+            if crate::icons::button(ui, crate::icons::Icon::Open, crate::i18n::text("update_open_release"), None, true, false).clicked() {
                 ui.ctx().open_url(egui::OpenUrl::new_tab(format!("{RELEASES}{tag}")));
             }
-            if ui.small_button(crate::i18n::text("update_dismiss")).clicked() {
+            if crate::icons::button(ui, crate::icons::Icon::Close, crate::i18n::text("update_dismiss"), None, true, false).clicked() {
                 *dismissed = Some(tag.clone());
             }
         });

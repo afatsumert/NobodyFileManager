@@ -42,6 +42,32 @@ pub struct Entry {
 }
 
 impl Entry {
+    // Sanal liste kaynakları (ör. arşiv içi gezinme) için uyumlu dosya/klasör kaydı oluşturur.
+    pub fn virtual_entry(
+        name: String,
+        path: PathBuf,
+        is_dir: bool,
+        size: Option<u64>,
+        modified: Option<SystemTime>,
+    ) -> Self {
+        let extension = if !is_dir {
+            path.extension().unwrap_or_default().to_string_lossy().to_lowercase()
+        } else {
+            String::new()
+        };
+        Self {
+            sort_name: name.to_lowercase(),
+            name,
+            path,
+            is_dir,
+            is_hidden: false,
+            extension,
+            size,
+            modified,
+            created: modified,
+        }
+    }
+
     pub fn matches(&self, query: &str) -> bool {
         self.sort_name.contains(query)
     }
@@ -279,6 +305,12 @@ fn read_folder(path: &Path, cancelled: &AtomicBool, sort: Sort) -> io::Result<Fo
         });
     }
 
+    sort_entries(&mut entries, sort);
+    Ok(Folder { path, entries, skipped })
+}
+
+// Dosya listesini klasörler üstte olacak şekilde seçilen alana göre sıralar.
+pub fn sort_entries(entries: &mut [Entry], sort: Sort) {
     entries.sort_unstable_by(|left, right| {
         right.is_dir.cmp(&left.is_dir).then_with(|| {
             let order = match sort.field {
@@ -292,7 +324,6 @@ fn read_folder(path: &Path, cancelled: &AtomicBool, sort: Sort) -> io::Result<Fo
             if sort.descending { order.reverse() } else { order }
         })
     });
-    Ok(Folder { path, entries, skipped })
 }
 
 #[cfg(test)]

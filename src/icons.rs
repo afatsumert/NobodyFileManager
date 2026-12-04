@@ -55,6 +55,10 @@ pub enum Icon {
     SplitHorizontal,
     SplitVertical,
     NewWindow,
+    Go,
+    DevicePreview,
+    Portrait,
+    Landscape,
 }
 
 pub fn button(
@@ -65,7 +69,13 @@ pub fn button(
     enabled: bool,
     show_label: bool,
 ) -> Response {
-    icon_button(ui, icon, label, shortcut, enabled, show_label, false)
+    icon_button(ui, icon, label, shortcut, enabled, show_label, (false, 17.0))
+}
+
+pub fn toggle(
+    ui: &mut Ui, icon: Icon, label: &str, enabled: bool, selected: bool, glyph_size: f32,
+) -> Response {
+    icon_button(ui, icon, label, None, enabled, false, (selected, glyph_size))
 }
 
 pub fn navigation(
@@ -167,24 +177,56 @@ fn menu_item_with_sense(
 
 fn icon_button(
     ui: &mut Ui, icon: Icon, label: &str, shortcut: Option<&str>, enabled: bool,
-    show_label: bool, selected: bool,
+    show_label: bool, (selected, glyph_size): (bool, f32),
 ) -> Response {
     let caption = if show_label { format!("     {label}") } else { String::new() };
-    let response = ui.add_enabled(enabled, Button::new(caption).min_size(vec2(28.0, 27.0)).frame(false).selected(selected));
+    let response = ui.add_enabled(enabled, Button::new(caption).min_size(vec2((glyph_size + 8.0).max(28.0), 27.0)).frame(false).selected(selected));
     response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, enabled, label));
     let mut center = response.rect.center();
     if show_label {
         center.x = response.rect.left() + 12.0;
     }
     let painter = ui.painter_at(response.rect);
-    if enabled && (response.hovered() || response.has_focus()) {
-        painter.rect_filled(response.rect.shrink(1.0), 6, crate::theme::gray(ui, 56, 220));
+    if selected || (enabled && (response.hovered() || response.has_focus())) {
+        let fill = if selected { ui.visuals().selection.bg_fill } else { crate::theme::gray(ui, 56, 220) };
+        painter.rect_filled(response.rect.shrink(1.0), 6, fill);
     }
-    paint(&painter, center, icon, 17.0, glyph_color(&response, selected));
-    match shortcut {
-        Some(shortcut) => response.on_hover_text(format!("{label} ({shortcut})")),
-        None => response.on_hover_text(label),
+    paint(&painter, center, icon, glyph_size, glyph_color(&response, selected));
+    let hint = shortcut.map_or_else(|| label.to_owned(), |shortcut| format!("{label} ({shortcut})"));
+    toolbar_hint(&response, &hint);
+    response
+}
+
+fn toolbar_hint(response: &Response, hint: &str) {
+    let ctx = &response.ctx;
+    if !response.contains_pointer() || ctx.memory(|memory| memory.any_popup_open()) {
+        return;
     }
+    let elapsed = ctx.input(|input| {
+        input.pointer.time_since_last_movement().min(input.pointer.time_since_last_click())
+    });
+    let wait = ctx.style().interaction.tooltip_delay - elapsed;
+    if wait > 0.0 {
+        ctx.request_repaint_after_secs(wait);
+        return;
+    }
+    let rect = ctx.layer_transform_to_global(response.layer_id)
+        .map_or(response.rect, |transform| transform * response.rect);
+    // Keep the tooltip above the web toolbar, away from the native WebView2 child window.
+    let (pivot, anchor) = if rect.top() - ctx.screen_rect().top() >= 36.0 {
+        (Align2::LEFT_BOTTOM, rect.left_top() - vec2(0.0, 4.0))
+    } else {
+        (Align2::LEFT_TOP, rect.left_bottom() + vec2(0.0, 4.0))
+    };
+    eframe::egui::Area::new(response.id.with("toolbar-hint"))
+        .order(eframe::egui::Order::Tooltip)
+        .interactable(false).pivot(pivot).fixed_pos(anchor)
+        .show(ctx, |ui| {
+            eframe::egui::Frame::popup(ui.style()).show(ui, |ui| {
+                ui.set_max_width(ui.spacing().tooltip_width);
+                ui.label(hint);
+            });
+        });
 }
 
 fn glyph_color(response: &Response, active: bool) -> Color32 {
@@ -247,6 +289,10 @@ fn source(icon: Icon) -> &'static str {
         Icon::SplitHorizontal => include_str!("../assets/lucide/columns-2.svg"),
         Icon::SplitVertical => include_str!("../assets/lucide/rows-2.svg"),
         Icon::NewWindow => include_str!("../assets/lucide/app-window.svg"),
+        Icon::Go => include_str!("../assets/icons/go.svg"),
+        Icon::DevicePreview => include_str!("../assets/icons/device-preview.svg"),
+        Icon::Portrait => include_str!("../assets/icons/portrait.svg"),
+        Icon::Landscape => include_str!("../assets/icons/landscape.svg"),
     }
 }
 
@@ -276,5 +322,42 @@ pub fn paint(painter: &Painter, center: Pos2, icon: Icon, size: f32, color: Colo
     if let Some(texture) = texture {
         painter.image(texture.id(), Rect::from_center_size(center, vec2(size, size)),
             Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), color);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use eframe::egui::{self, Rect, Shape};
+
+    #[test]
+    fn icon_only_action_reveals_its_label_above_the_button_on_hover() {
+        fn text_y(shape: &Shape) -> Option<f32> {
+            match shape {
+                Shape::Text(text) if text.galley.text() == "Device preview" => Some(text.pos.y),
+                Shape::Vec(shapes) => shapes.iter().find_map(text_y),
+                _ => None,
+            }
+        }
+
+        let ctx = egui::Context::default();
+        let mut rect = Rect::NOTHING;
+        let mut draw = |time, events| {
+            let output = ctx.run(egui::RawInput { time: Some(time), events, ..Default::default() }, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.add_space(100.0);
+                    rect = toggle(ui, Icon::DevicePreview, "Device preview", true, false, 27.0).rect;
+                });
+            });
+            (rect, output.shapes.iter().find_map(|shape| text_y(&shape.shape)))
+        };
+
+        let (rect, idle) = draw(0.0, vec![]);
+        assert!(idle.is_none());
+        let (_, initial) = draw(0.1, vec![egui::Event::PointerMoved(rect.center())]);
+        assert!(initial.is_none());
+        draw(1.0, vec![]);
+        let (_, hovered) = draw(1.1, vec![]);
+        assert!(hovered.is_some_and(|y| y < rect.top()));
     }
 }

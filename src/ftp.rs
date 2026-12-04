@@ -310,6 +310,11 @@ impl RemoteTab {
 
     pub fn drop_directory(&self) -> Option<&str> { if self.is_busy() { None } else { self.path.as_deref() } }
 
+    // Oturum kaydı için bağlantının etkin uzak klasör yolunu döndürür.
+    pub fn current_path(&self) -> Option<String> {
+        self.path.clone()
+    }
+
     pub fn upload_from(&mut self, directory: String, paths: Vec<PathBuf>, ctx: &Context) {
         if let Some(view) = self.path.clone() {
             self.queue(Request::Upload { directory, view, paths }, Destination::Upload, ctx);
@@ -459,14 +464,14 @@ impl RemoteTab {
             }
             let Some(text) = &mut self.address else { return };
             let id = Id::new(("ftp-path", tab_id));
-            let width = (ui.available_width() - 54.0).max(1.0);
+            let width = (ui.available_width() - 28.0 - ui.spacing().item_spacing.x).max(1.0);
             let mut output = TextEdit::singleline(text)
                 .id(id)
                 .desired_width(width)
                 .min_size(vec2(width, 26.0))
                 .hint_text(tr("folder_path_2"))
                 .show(ui);
-            let go = ui.button(tr("go"));
+            let go = icons::button(ui, Icon::Go, tr("go"), Some("Enter"), ready, false);
             if std::mem::take(&mut self.address_focus) {
                 output.response.request_focus();
                 output.state.cursor.set_char_range(Some(CCursorRange::two(
@@ -1077,10 +1082,10 @@ impl RemoteTab {
             });
         } else if let Some(error) = self.error.clone() {
             ui.horizontal(|ui| {
-                if ui.small_button(tr("retry")).clicked() {
+                if icons::button(ui, Icon::Refresh, tr("retry"), None, true, false).clicked() {
                     self.retry(ui.ctx());
                 }
-                if ui.small_button(tr("close")).clicked() {
+                if icons::button(ui, Icon::Close, tr("close"), None, true, false).clicked() {
                     self.error = None;
                 }
                 ui.add(
@@ -1090,14 +1095,13 @@ impl RemoteTab {
             });
         } else if let Some(file) = self.downloaded.clone() {
             ui.horizontal(|ui| {
-                if ui.button(tr("show_downloaded_file"))
-                    .on_hover_text(file.display().to_string())
+                if icons::button(ui, Icon::Folder, &format!("{}\n{}", tr("show_downloaded_file"), file.display()), None, true, false)
                     .clicked()
                     && let Some(folder) = file.parent()
                 {
                     let _ = crate::open_file(folder);
                 }
-                if ui.small_button("×").clicked() {
+                if icons::button(ui, Icon::Close, tr("close"), None, true, false).clicked() {
                     self.downloaded = None;
                 }
             });

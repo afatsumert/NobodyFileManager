@@ -29,6 +29,10 @@ pub enum Command {
     Refresh,
     Terminal,
     Sort(Sort),
+    ExtractHere,
+    ExtractToSubfolder,
+    ExtractToFolder,
+    CompressToZip,
 }
 
 fn choose(ui: &mut Ui, label: &str, enabled: bool, command: Command, result: &mut Option<Command>) {
@@ -52,6 +56,9 @@ fn choose(ui: &mut Ui, label: &str, enabled: bool, command: Command, result: &mu
         Command::SelectAll => (Icon::All, "Ctrl+A"),
         Command::Refresh => (Icon::Refresh, "F5"),
         Command::Terminal => (Icon::Code, ""),
+        Command::ExtractHere | Command::ExtractToSubfolder | Command::ExtractToFolder | Command::CompressToZip => {
+            (Icon::Archive, "")
+        }
         _ => (Icon::File, ""),
     };
     if icons::menu_item(ui, icon, label, shortcut, enabled).clicked() {
@@ -67,6 +74,7 @@ pub fn context(
     selected: usize,
     selected_folder: bool,
     selected_shortcut: bool,
+    selected_archive: bool,
     has_folder: bool,
     sort: Sort,
     busy: bool,
@@ -75,23 +83,33 @@ pub fn context(
     ui.set_width(248.0);
     let can_paste_shortcut = has_folder && !busy && file_ops::can_paste();
     let can_paste = can_paste_shortcut || (has_folder && !busy && file_ops::can_paste_remote());
-    let can_open_target = selected_folder || selected_shortcut;
+    let can_open_target = selected_folder || selected_shortcut || selected_archive;
     if on_item && selected > 0 {
         if selected == 1 {
             choose(ui, tr("open"), true, Command::Open, result);
             if can_open_target {
                 choose(ui, tr("open_in_new_tab"), true, Command::NewTab, result);
                 choose(ui, tr("open_in_split_view"), true, Command::OpenInSplit, result);
-                choose(ui, tr("open_in_new_window"), true, Command::NewWindow, result);
+                if selected_folder || selected_shortcut {
+                    choose(ui, tr("open_in_new_window"), true, Command::NewWindow, result);
+                }
             }
             if selected_folder {
                 choose(ui, tr("change_folder_color"), !busy, Command::FolderColor, result);
+            }
+            if selected_archive {
+                submenus.button(ui, Icon::Archive, tr("archive"), !busy, 225.0, |ui| {
+                    choose(ui, tr("extract_here"), true, Command::ExtractHere, result);
+                    choose(ui, tr("extract_to_subfolder"), true, Command::ExtractToSubfolder, result);
+                    choose(ui, tr("extract_to_folder_ellipsis"), true, Command::ExtractToFolder, result);
+                });
             }
             ui.separator();
         }
         choose(ui, tr("cut"), true, Command::Copy { cut: true }, result);
         choose(ui, tr("copy"), true, Command::Copy { cut: false }, result);
         choose(ui, tr("copy_path"), true, Command::CopyPath, result);
+        choose(ui, tr("compress_to_zip"), !busy && has_folder, Command::CompressToZip, result);
         if selected == 1 && selected_folder {
             choose(ui, tr("paste_into_this_folder"), can_paste, Command::Paste { inside: true }, result);
             choose(ui, tr("paste_as_shortcut"), can_paste_shortcut, Command::PasteShortcut { inside: true }, result);

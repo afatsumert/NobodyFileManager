@@ -292,4 +292,105 @@ mod tests {
         assert_eq!(std::fs::read(folder.path().join("Documents/original.txt")).unwrap(), b"original");
         assert_eq!(std::fs::read_dir(folder.path()).unwrap().count(), 2);
     }
+
+    #[test]
+    fn ftp_delete_directory_removes_nested_and_hidden_entries() {
+        let Ok(python) = crate::python_runtime::python() else {
+            return;
+        };
+        let client_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/ftp/client.py");
+        let script = r#"
+import ftplib, importlib.util, posixpath, sys
+
+spec = importlib.util.spec_from_file_location("nfm_ftp_client", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+class FakeFTP:
+    def __init__(self):
+        self.cwd_path = "/root"
+        self.dirs = {
+            "/root",
+            "/root/empty",
+            "/root/full",
+            "/root/full/nested",
+        }
+        self.files = {
+            "/root/keep.txt": b"1",
+            "/root/full/a.txt": b"2",
+            "/root/full/.htaccess": b"3",
+            "/root/full/nested/b.txt": b"4",
+        }
+
+    def _norm(self, path):
+        if path.startswith("/"):
+            return posixpath.normpath(path)
+        return posixpath.normpath(posixpath.join(self.cwd_path, path))
+
+    def pwd(self):
+        return self.cwd_path
+
+    def cwd(self, path):
+        target = self._norm(path)
+        if target not in self.dirs:
+            raise ftplib.error_perm("550 Not a directory")
+        self.cwd_path = target
+
+    def mlsd(self, facts=None):
+        raise ftplib.error_perm("500 MLSD not supported")
+
+    def retrlines(self, cmd, callback):
+        show_hidden = cmd == "LIST -a"
+        prefix = self.cwd_path.rstrip("/") + "/"
+        for d in sorted(self.dirs):
+            if d != self.cwd_path and posixpath.dirname(d) == self.cwd_path:
+                name = posixpath.basename(d)
+                callback(f"drwxr-xr-x 1 user group 0 Jan 1 12:00 {name}")
+        for f in sorted(self.files):
+            if posixpath.dirname(f) == self.cwd_path:
+                name = posixpath.basename(f)
+                if not show_hidden and name.startswith("."):
+                    continue
+                callback(f"-rw-r--r-- 1 user group 1 Jan 1 12:00 {name}")
+
+    def delete(self, path):
+        target = self._norm(path)
+        if target not in self.files:
+            raise ftplib.error_perm("550 File not found")
+        del self.files[target]
+
+    def rmd(self, path):
+        target = self._norm(path)
+        if target not in self.dirs:
+            raise ftplib.error_perm("550 Directory not found")
+        has_child_dir = any(d != target and posixpath.dirname(d) == target for d in self.dirs)
+        has_child_file = any(posixpath.dirname(f) == target for f in self.files)
+        if has_child_dir or has_child_file:
+            raise ftplib.error_perm("550 Can't remove directory: Directory not empty")
+        self.dirs.remove(target)
+
+ftp = FakeFTP()
+mod.delete_directory(ftp, "/root/empty")
+assert "/root/empty" not in ftp.dirs
+assert ftp.pwd() == "/root"
+
+mod.delete_directory(ftp, "/root/full")
+assert "/root/full" not in ftp.dirs
+assert "/root/full/nested" not in ftp.dirs
+assert list(ftp.files.keys()) == ["/root/keep.txt"]
+assert ftp.pwd() == "/root"
+"#;
+        let output = std::process::Command::new(python)
+            .arg("-c")
+            .arg(script)
+            .arg(client_path)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "Python FTP test hatası:\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
 }

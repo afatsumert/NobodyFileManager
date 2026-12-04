@@ -1,0 +1,705 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>3D Viewer</title>
+<style>
+  :root {
+    --bg: #1e2024;
+    --panel: rgba(34, 37, 43, 0.86);
+    --border: rgba(255, 255, 255, 0.12);
+    --text: #e8eaed;
+    --muted: #9aa0a6;
+    --accent: #4a8ac6;
+  }
+  body.light {
+    --bg: #f1f3f6;
+    --panel: rgba(255, 255, 255, 0.88);
+    --border: rgba(0, 0, 0, 0.12);
+    --text: #1f2328;
+    --muted: #59636e;
+    --accent: #2a6cae;
+  }
+  * { box-sizing: border-box; user-select: none; }
+  html, body {
+    margin: 0; padding: 0; width: 100%; height: 100%;
+    overflow: hidden; background: var(--bg); color: var(--text);
+    font-family: "Segoe UI", system-ui, sans-serif;
+  }
+  canvas { display: block; width: 100%; height: 100%; cursor: grab; }
+  canvas:active { cursor: grabbing; }
+  .hud {
+    position: fixed; top: 8px; left: 8px; right: 8px;
+    display: flex; align-items: center; justify-content: space-between; gap: 6px;
+    pointer-events: none;
+  }
+  .pill {
+    pointer-events: auto;
+    display: inline-flex; align-items: center; gap: 4px;
+    background: var(--panel); border: 1px solid var(--border);
+    border-radius: 8px; padding: 4px 6px;
+    backdrop-filter: blur(8px); font-size: 11px; color: var(--muted);
+  }
+  button {
+    border: 1px solid transparent; background: transparent; color: var(--text);
+    font-size: 11px; padding: 3px 7px; border-radius: 5px; cursor: pointer;
+    font-family: inherit;
+  }
+  button:hover { background: rgba(128, 128, 128, 0.16); }
+  button.active { background: var(--accent); color: #fff; }
+  .status {
+    position: fixed; bottom: 8px; left: 8px;
+    background: var(--panel); border: 1px solid var(--border);
+    border-radius: 6px; padding: 3px 8px; font-size: 11px; color: var(--muted);
+    pointer-events: none;
+  }
+  .error {
+    position: fixed; inset: 0; display: none; align-items: center; justify-content: center;
+    padding: 18px; text-align: center; font-size: 13px; color: #f28b82;
+  }
+</style>
+</head>
+<body>
+<canvas id="gl"></canvas>
+<div class="hud">
+  <div class="pill" id="meta">Loading...</div>
+  <div class="pill">
+    <button id="btn-wire">Wire</button>
+    <button id="btn-spin" class="active">Spin</button>
+    <button id="btn-reset">Reset</button>
+  </div>
+</div>
+<div class="status" id="hint">Drag: Orbit · Wheel: Zoom · Right-drag: Pan</div>
+<div class="error" id="err"></div>
+
+<script>
+// Tamamen çevrimdışı WebGL 3D model görüntüleyici (OBJ, STL, glTF/GLB, PLY)
+(function () {
+  const params = new URLSearchParams(location.search);
+  const src = params.get("src") || (location.pathname.replace(/\/3d$/, "/file") + "?v=" + (params.get("v") || "1"));
+  const ext = (params.get("ext") || "").toLowerCase();
+  const theme = params.get("theme") || "dark";
+  const lang = params.get("lang") || "en";
+  if (theme === "light") document.body.classList.add("light");
+
+  const tr = lang === "tr" ? {
+    wire: "Tel kafes", spin: "Döndür", reset: "Sıfırla",
+    loading: "Model yükleniyor...",
+    hint: "Sürükle: Döndür · Tekerlek: Yakınlaştır · Sağ sürükle: Kaydır",
+    tris: "üçgen",
+    empty: "Modelde çizilebilir üçgen bulunamadı.",
+    fail: "3D model yüklenemedi: "
+  } : {
+    wire: "Wireframe", spin: "Spin", reset: "Reset",
+    loading: "Loading model...",
+    hint: "Drag: Orbit · Wheel: Zoom · Right-drag: Pan",
+    tris: "triangles",
+    empty: "No drawable triangles found in model.",
+    fail: "Failed to load 3D model: "
+  };
+
+  const metaEl = document.getElementById("meta");
+  const errEl = document.getElementById("err");
+  const btnWire = document.getElementById("btn-wire");
+  const btnSpin = document.getElementById("btn-spin");
+  const btnReset = document.getElementById("btn-reset");
+  btnWire.textContent = tr.wire;
+  btnSpin.textContent = tr.spin;
+  btnReset.textContent = tr.reset;
+  metaEl.textContent = tr.loading;
+  document.getElementById("hint").textContent = tr.hint;
+
+  function showError(msg) {
+    metaEl.textContent = ext.toUpperCase() || "3D";
+    errEl.style.display = "flex";
+    errEl.textContent = msg;
+  }
+
+  const canvas = document.getElementById("gl");
+  const gl = canvas.getContext("webgl", { antialias: true, alpha: false });
+  if (!gl) { showError(tr.fail + "WebGL unavailable"); return; }
+
+  // Basit mat4 ve vec3 yardımcıları
+  function m4Identity() {
+    return new Float32Array([1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]);
+  }
+  function m4Mul(a, b) {
+    const o = new Float32Array(16);
+    for (let c = 0; c < 4; c++) {
+      for (let r = 0; r < 4; r++) {
+        o[c*4+r] = a[0*4+r]*b[c*4+0] + a[1*4+r]*b[c*4+1] + a[2*4+r]*b[c*4+2] + a[3*4+r]*b[c*4+3];
+      }
+    }
+    return o;
+  }
+  function m4Perspective(fov, aspect, near, far) {
+    const f = 1 / Math.tan(fov / 2), nf = 1 / (near - far);
+    return new Float32Array([
+      f / aspect, 0, 0, 0,
+      0, f, 0, 0,
+      0, 0, (far + near) * nf, -1,
+      0, 0, 2 * far * near * nf, 0
+    ]);
+  }
+  function m4LookAt(eye, target, up) {
+    let zx = eye[0]-target[0], zy = eye[1]-target[1], zz = eye[2]-target[2];
+    let zl = Math.hypot(zx, zy, zz) || 1; zx/=zl; zy/=zl; zz/=zl;
+    let xx = up[1]*zz - up[2]*zy, xy = up[2]*zx - up[0]*zz, xz = up[0]*zy - up[1]*zx;
+    let xl = Math.hypot(xx, xy, xz) || 1; xx/=xl; xy/=xl; xz/=xl;
+    let yx = zy*xz - zz*xy, yy = zz*xx - zx*xz, yz = zx*xy - zy*xx;
+    return new Float32Array([
+      xx, yx, zx, 0,
+      xy, yy, zy, 0,
+      xz, yz, zz, 0,
+      -(xx*eye[0]+xy*eye[1]+xz*eye[2]),
+      -(yx*eye[0]+yy*eye[1]+yz*eye[2]),
+      -(zx*eye[0]+zy*eye[1]+zz*eye[2]),
+      1
+    ]);
+  }
+  function m4FromTRS(t, q, s) {
+    const x=q[0], y=q[1], z=q[2], w=q[3];
+    const x2=x+x, y2=y+y, z2=z+z;
+    const xx=x*x2, xy=x*y2, xz=x*z2;
+    const yy=y*y2, yz=y*z2, zz=z*z2;
+    const wx=w*x2, wy=w*y2, wz=w*z2;
+    const sx=s[0], sy=s[1], sz=s[2];
+    return new Float32Array([
+      (1-(yy+zz))*sx, (xy+wz)*sx, (xz-wy)*sx, 0,
+      (xy-wz)*sy, (1-(xx+zz))*sy, (yz+wx)*sy, 0,
+      (xz+wy)*sz, (yz-wx)*sz, (1-(xx+yy))*sz, 0,
+      t[0], t[1], t[2], 1
+    ]);
+  }
+  function transformPoint(m, x, y, z) {
+    return [
+      m[0]*x + m[4]*y + m[8]*z + m[12],
+      m[1]*x + m[5]*y + m[9]*z + m[13],
+      m[2]*x + m[6]*y + m[10]*z + m[14]
+    ];
+  }
+  function transformDir(m, x, y, z) {
+    const nx = m[0]*x + m[4]*y + m[8]*z;
+    const ny = m[1]*x + m[5]*y + m[9]*z;
+    const nz = m[2]*x + m[6]*y + m[10]*z;
+    const l = Math.hypot(nx, ny, nz) || 1;
+    return [nx/l, ny/l, nz/l];
+  }
+
+  function pushFlatTriangle(posOut, nrmOut, ax, ay, az, bx, by, bz, cx, cy, cz) {
+    const ux = bx - ax, uy = by - ay, uz = bz - az;
+    const vx = cx - ax, vy = cy - ay, vz = cz - az;
+    let nx = uy*vz - uz*vy, ny = uz*vx - ux*vz, nz = ux*vy - uy*vx;
+    const len = Math.hypot(nx, ny, nz) || 1;
+    nx /= len; ny /= len; nz /= len;
+    posOut.push(ax, ay, az, bx, by, bz, cx, cy, cz);
+    nrmOut.push(nx, ny, nz, nx, ny, nz, nx, ny, nz);
+  }
+
+  // --- STL Ayrıştırıcı (Binary ve ASCII) ---
+  function parseSTL(buf) {
+    const bytes = new Uint8Array(buf);
+    const dv = new DataView(buf);
+    const pos = [], nrm = [];
+    let isAscii = false;
+    if (bytes.length >= 84) {
+      const triCount = dv.getUint32(80, true);
+      const expected = 84 + triCount * 50;
+      if (expected !== bytes.length) {
+        const head = new TextDecoder().decode(bytes.slice(0, Math.min(256, bytes.length)));
+        if (/^\s*solid\b/i.test(head) && head.toLowerCase().includes("facet")) isAscii = true;
+      }
+      if (!isAscii && bytes.length >= 84) {
+        const safeCount = Math.min(triCount, Math.floor((bytes.length - 84) / 50));
+        for (let i = 0; i < safeCount; i++) {
+          const off = 84 + i * 50;
+          let nx = dv.getFloat32(off, true), ny = dv.getFloat32(off+4, true), nz = dv.getFloat32(off+8, true);
+          const ax = dv.getFloat32(off+12, true), ay = dv.getFloat32(off+16, true), az = dv.getFloat32(off+20, true);
+          const bx = dv.getFloat32(off+24, true), by = dv.getFloat32(off+28, true), bz = dv.getFloat32(off+32, true);
+          const cx = dv.getFloat32(off+36, true), cy = dv.getFloat32(off+40, true), cz = dv.getFloat32(off+44, true);
+          if (Math.hypot(nx, ny, nz) < 1e-6) {
+            pushFlatTriangle(pos, nrm, ax, ay, az, bx, by, bz, cx, cy, cz);
+          } else {
+            pos.push(ax, ay, az, bx, by, bz, cx, cy, cz);
+            nrm.push(nx, ny, nz, nx, ny, nz, nx, ny, nz);
+          }
+        }
+        return { positions: new Float32Array(pos), normals: new Float32Array(nrm) };
+      }
+    }
+    const text = new TextDecoder().decode(bytes);
+    const verts = [];
+    for (const raw of text.split(/\r?\n/)) {
+      const line = raw.trim();
+      if (line.startsWith("vertex ")) {
+        const p = line.split(/\s+/);
+        if (p.length >= 4) verts.push([parseFloat(p[1]), parseFloat(p[2]), parseFloat(p[3])]);
+        if (verts.length === 3) {
+          pushFlatTriangle(pos, nrm, verts[0][0], verts[0][1], verts[0][2],
+            verts[1][0], verts[1][1], verts[1][2], verts[2][0], verts[2][1], verts[2][2]);
+          verts.length = 0;
+        }
+      }
+    }
+    return { positions: new Float32Array(pos), normals: new Float32Array(nrm) };
+  }
+
+  // --- OBJ Ayrıştırıcı ---
+  function parseOBJ(buf) {
+    const text = new TextDecoder().decode(buf);
+    const v = [], vn = [];
+    const pos = [], nrm = [];
+    for (const raw of text.split(/\r?\n/)) {
+      const line = raw.trim();
+      if (!line || line.startsWith("#")) continue;
+      const parts = line.split(/\s+/);
+      if (parts[0] === "v" && parts.length >= 4) {
+        v.push([parseFloat(parts[1]), parseFloat(parts[2]), parseFloat(parts[3])]);
+      } else if (parts[0] === "vn" && parts.length >= 4) {
+        vn.push([parseFloat(parts[1]), parseFloat(parts[2]), parseFloat(parts[3])]);
+      } else if (parts[0] === "f" && parts.length >= 4) {
+        const face = [];
+        for (let i = 1; i < parts.length; i++) {
+          const seg = parts[i].split("/");
+          let vi = parseInt(seg[0], 10);
+          if (isNaN(vi)) continue;
+          vi = vi < 0 ? v.length + vi : vi - 1;
+          let ni = seg.length >= 3 && seg[2] ? parseInt(seg[2], 10) : NaN;
+          if (!isNaN(ni)) ni = ni < 0 ? vn.length + ni : ni - 1;
+          if (v[vi]) face.push({ p: v[vi], n: !isNaN(ni) ? vn[ni] : null });
+        }
+        for (let i = 1; i + 1 < face.length; i++) {
+          const a = face[0], b = face[i], c = face[i+1];
+          if (a.n && b.n && c.n) {
+            pos.push(a.p[0], a.p[1], a.p[2], b.p[0], b.p[1], b.p[2], c.p[0], c.p[1], c.p[2]);
+            nrm.push(a.n[0], a.n[1], a.n[2], b.n[0], b.n[1], b.n[2], c.n[0], c.n[1], c.n[2]);
+          } else {
+            pushFlatTriangle(pos, nrm, a.p[0], a.p[1], a.p[2], b.p[0], b.p[1], b.p[2], c.p[0], c.p[1], c.p[2]);
+          }
+        }
+      }
+    }
+    return { positions: new Float32Array(pos), normals: new Float32Array(nrm) };
+  }
+
+  // --- PLY Ayrıştırıcı (ASCII + little-endian binary) ---
+  function parsePLY(buf) {
+    const bytes = new Uint8Array(buf);
+    const probe = new TextDecoder().decode(bytes.slice(0, Math.min(8192, bytes.length)));
+    const endMarker = probe.indexOf("end_header");
+    if (endMarker < 0) throw new Error("Invalid PLY header");
+    const headerSliceEnd = endMarker + "end_header".length;
+    let bodyStart = headerSliceEnd;
+    if (bytes[bodyStart] === 13 && bytes[bodyStart + 1] === 10) bodyStart += 2;
+    else if (bytes[bodyStart] === 10 || bytes[bodyStart] === 13) bodyStart += 1;
+
+    const headerLines = probe.slice(0, endMarker).split(/\r?\n/);
+    let format = "ascii";
+    let vertexCount = 0, faceCount = 0;
+    let currentEl = "";
+    const vertexProps = [];
+    const faceProps = [];
+    for (const raw of headerLines) {
+      const p = raw.trim().split(/\s+/);
+      if (p[0] === "format") format = p[1];
+      else if (p[0] === "element") {
+        currentEl = p[1];
+        if (currentEl === "vertex") vertexCount = parseInt(p[2], 10);
+        else if (currentEl === "face") faceCount = parseInt(p[2], 10);
+      } else if (p[0] === "property") {
+        if (currentEl === "vertex") vertexProps.push({ type: p[1], name: p[2] });
+        else if (currentEl === "face") faceProps.push(p);
+      }
+    }
+
+    const typeInfo = {
+      char: [1, (d,o)=>d.getInt8(o)], int8: [1, (d,o)=>d.getInt8(o)],
+      uchar: [1, (d,o)=>d.getUint8(o)], uint8: [1, (d,o)=>d.getUint8(o)],
+      short: [2, (d,o)=>d.getInt16(o,true)], int16: [2, (d,o)=>d.getInt16(o,true)],
+      ushort: [2, (d,o)=>d.getUint16(o,true)], uint16: [2, (d,o)=>d.getUint16(o,true)],
+      int: [4, (d,o)=>d.getInt32(o,true)], int32: [4, (d,o)=>d.getInt32(o,true)],
+      uint: [4, (d,o)=>d.getUint32(o,true)], uint32: [4, (d,o)=>d.getUint32(o,true)],
+      float: [4, (d,o)=>d.getFloat32(o,true)], float32: [4, (d,o)=>d.getFloat32(o,true)],
+      double: [8, (d,o)=>d.getFloat64(o,true)], float64: [8, (d,o)=>d.getFloat64(o,true)],
+    };
+
+    const verts = [];
+    const pos = [], nrm = [];
+    if (format === "ascii") {
+      const body = new TextDecoder().decode(bytes.slice(bodyStart));
+      const lines = body.split(/\r?\n/).filter(l => l.trim().length > 0);
+      const xi = vertexProps.findIndex(p=>p.name==="x");
+      const yi = vertexProps.findIndex(p=>p.name==="y");
+      const zi = vertexProps.findIndex(p=>p.name==="z");
+      for (let i = 0; i < vertexCount && i < lines.length; i++) {
+        const vals = lines[i].trim().split(/\s+/).map(Number);
+        verts.push([vals[xi]||0, vals[yi]||0, vals[zi]||0]);
+      }
+      for (let i = 0; i < faceCount && (vertexCount + i) < lines.length; i++) {
+        const vals = lines[vertexCount + i].trim().split(/\s+/).map(Number);
+        const cnt = vals[0] || 0;
+        for (let k = 1; k + 1 < cnt; k++) {
+          const a = verts[vals[1]], b = verts[vals[1+k]], c = verts[vals[2+k]];
+          if (a && b && c) pushFlatTriangle(pos, nrm, a[0],a[1],a[2], b[0],b[1],b[2], c[0],c[1],c[2]);
+        }
+      }
+    } else if (format === "binary_little_endian") {
+      const dv = new DataView(buf);
+      let off = bodyStart;
+      for (let i = 0; i < vertexCount; i++) {
+        let vx=0, vy=0, vz=0;
+        for (const prop of vertexProps) {
+          const info = typeInfo[prop.type] || [4, (d,o)=>d.getFloat32(o,true)];
+          const val = info[1](dv, off);
+          off += info[0];
+          if (prop.name === "x") vx = val;
+          else if (prop.name === "y") vy = val;
+          else if (prop.name === "z") vz = val;
+        }
+        verts.push([vx, vy, vz]);
+      }
+      for (let i = 0; i < faceCount && off < bytes.length; i++) {
+        const cnt = dv.getUint8(off++);
+        const idx = [];
+        for (let j = 0; j < cnt; j++) { idx.push(dv.getInt32(off, true)); off += 4; }
+        for (let k = 1; k + 1 < cnt; k++) {
+          const a = verts[idx[0]], b = verts[idx[k]], c = verts[idx[k+1]];
+          if (a && b && c) pushFlatTriangle(pos, nrm, a[0],a[1],a[2], b[0],b[1],b[2], c[0],c[1],c[2]);
+        }
+      }
+    } else {
+      throw new Error("Unsupported PLY format: " + format);
+    }
+    return { positions: new Float32Array(pos), normals: new Float32Array(nrm) };
+  }
+
+  // --- GLB / glTF 2.0 Ayrıştırıcı ---
+  async function parseGLTF(buf, isGlb) {
+    let gltfJson, binChunk = null;
+    const dv = new DataView(buf);
+    if (isGlb) {
+      if (dv.getUint32(0, true) !== 0x46546C67) throw new Error("Invalid GLB magic");
+      let off = 12;
+      while (off + 8 <= buf.byteLength) {
+        const len = dv.getUint32(off, true);
+        const type = dv.getUint32(off + 4, true);
+        off += 8;
+        const chunk = buf.slice(off, off + len);
+        if (type === 0x4E4F534A) gltfJson = JSON.parse(new TextDecoder().decode(chunk));
+        else if (type === 0x004E4942) binChunk = chunk;
+        off += len;
+      }
+    } else {
+      gltfJson = JSON.parse(new TextDecoder().decode(buf));
+    }
+    if (!gltfJson || !gltfJson.meshes) throw new Error("Missing glTF meshes");
+
+    const buffers = [];
+    for (let i = 0; i < (gltfJson.buffers || []).length; i++) {
+      const b = gltfJson.buffers[i];
+      if (!b.uri && binChunk && i === 0) {
+        buffers.push(binChunk);
+      } else if (b.uri && b.uri.startsWith("data:")) {
+        const b64 = b.uri.split(",")[1] || "";
+        const raw = atob(b64);
+        const arr = new Uint8Array(raw.length);
+        for (let j = 0; j < raw.length; j++) arr[j] = raw.charCodeAt(j);
+        buffers.push(arr.buffer);
+      } else if (b.uri) {
+        const base = src.slice(0, src.lastIndexOf("/file")) + "/asset/";
+        const resp = await fetch(base + encodeURIComponent(b.uri));
+        if (!resp.ok) throw new Error("Could not load buffer " + b.uri);
+        buffers.push(await resp.arrayBuffer());
+      }
+    }
+
+    function readAccessor(idx) {
+      const acc = gltfJson.accessors[idx];
+      const bv = gltfJson.bufferViews[acc.bufferView];
+      const bufData = buffers[bv.buffer || 0];
+      const byteOff = (bv.byteOffset || 0) + (acc.byteOffset || 0);
+      const numComps = { SCALAR:1, VEC2:2, VEC3:3, VEC4:4 }[acc.type] || 1;
+      const compSize = acc.componentType === 5126 ? 4 : acc.componentType === 5125 ? 4 : acc.componentType === 5123 ? 2 : 1;
+      const stride = bv.byteStride || (numComps * compSize);
+      const view = new DataView(bufData);
+      const out = acc.componentType === 5126 ? new Float32Array(acc.count * numComps) : new Uint32Array(acc.count * numComps);
+      for (let i = 0; i < acc.count; i++) {
+        const base = byteOff + i * stride;
+        for (let c = 0; c < numComps; c++) {
+          const p = base + c * compSize;
+          if (acc.componentType === 5126) out[i*numComps+c] = view.getFloat32(p, true);
+          else if (acc.componentType === 5125) out[i*numComps+c] = view.getUint32(p, true);
+          else if (acc.componentType === 5123) out[i*numComps+c] = view.getUint16(p, true);
+          else out[i*numComps+c] = view.getUint8(p);
+        }
+      }
+      return out;
+    }
+
+    const pos = [], nrm = [];
+    function emitMesh(meshIdx, worldMat) {
+      const mesh = gltfJson.meshes[meshIdx];
+      if (!mesh) return;
+      for (const prim of mesh.primitives || []) {
+        if (prim.mode !== undefined && prim.mode !== 4) continue;
+        if (prim.attributes.POSITION === undefined) continue;
+        const pArr = readAccessor(prim.attributes.POSITION);
+        const nArr = prim.attributes.NORMAL !== undefined ? readAccessor(prim.attributes.NORMAL) : null;
+        const idx = prim.indices !== undefined ? readAccessor(prim.indices) : null;
+        const triCount = idx ? Math.floor(idx.length / 3) : Math.floor(pArr.length / 9);
+        for (let t = 0; t < triCount; t++) {
+          const i0 = idx ? idx[t*3] : t*3;
+          const i1 = idx ? idx[t*3+1] : t*3+1;
+          const i2 = idx ? idx[t*3+2] : t*3+2;
+          const a = transformPoint(worldMat, pArr[i0*3], pArr[i0*3+1], pArr[i0*3+2]);
+          const b = transformPoint(worldMat, pArr[i1*3], pArr[i1*3+1], pArr[i1*3+2]);
+          const c = transformPoint(worldMat, pArr[i2*3], pArr[i2*3+1], pArr[i2*3+2]);
+          if (nArr) {
+            const na = transformDir(worldMat, nArr[i0*3], nArr[i0*3+1], nArr[i0*3+2]);
+            const nb = transformDir(worldMat, nArr[i1*3], nArr[i1*3+1], nArr[i1*3+2]);
+            const nc = transformDir(worldMat, nArr[i2*3], nArr[i2*3+1], nArr[i2*3+2]);
+            pos.push(a[0],a[1],a[2], b[0],b[1],b[2], c[0],c[1],c[2]);
+            nrm.push(na[0],na[1],na[2], nb[0],nb[1],nb[2], nc[0],nc[1],nc[2]);
+          } else {
+            pushFlatTriangle(pos, nrm, a[0],a[1],a[2], b[0],b[1],b[2], c[0],c[1],c[2]);
+          }
+        }
+      }
+    }
+
+    function walkNode(nodeIdx, parentMat) {
+      const node = gltfJson.nodes[nodeIdx];
+      if (!node) return;
+      let local = m4Identity();
+      if (node.matrix) local = new Float32Array(node.matrix);
+      else local = m4FromTRS(node.translation || [0,0,0], node.rotation || [0,0,0,1], node.scale || [1,1,1]);
+      const world = m4Mul(parentMat, local);
+      if (node.mesh !== undefined) emitMesh(node.mesh, world);
+      for (const ch of node.children || []) walkNode(ch, world);
+    }
+
+    if (gltfJson.scenes && gltfJson.scenes.length > 0 && gltfJson.nodes) {
+      const scene = gltfJson.scenes[gltfJson.scene || 0];
+      for (const n of scene.nodes || []) walkNode(n, m4Identity());
+    } else {
+      for (let i = 0; i < gltfJson.meshes.length; i++) emitMesh(i, m4Identity());
+    }
+    return { positions: new Float32Array(pos), normals: new Float32Array(nrm) };
+  }
+
+  function compileShader(type, source) {
+    const sh = gl.createShader(type);
+    gl.shaderSource(sh, source);
+    gl.compileShader(sh);
+    if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(sh));
+    return sh;
+  }
+
+  const prog = gl.createProgram();
+  gl.attachShader(prog, compileShader(gl.VERTEX_SHADER, `
+    attribute vec3 aPos;
+    attribute vec3 aNrm;
+    uniform mat4 uMvp;
+    uniform mat4 uModel;
+    varying vec3 vNrm;
+    void main() {
+      vNrm = mat3(uModel) * aNrm;
+      gl_Position = uMvp * vec4(aPos, 1.0);
+    }
+  `));
+  gl.attachShader(prog, compileShader(gl.FRAGMENT_SHADER, `
+    precision mediump float;
+    varying vec3 vNrm;
+    uniform vec3 uBaseColor;
+    uniform float uUnlit;
+    void main() {
+      if (uUnlit > 0.5) {
+        gl_FragColor = vec4(uBaseColor, 1.0);
+        return;
+      }
+      vec3 n = normalize(vNrm);
+      vec3 keyDir = normalize(vec3(0.65, 0.85, 0.72));
+      vec3 fillDir = normalize(vec3(-0.75, 0.35, -0.55));
+      float d1 = max(dot(n, keyDir), 0.0);
+      float d2 = max(dot(n, fillDir), 0.0);
+      vec3 col = uBaseColor * (0.28 + 0.62 * d1 + 0.25 * d2) + vec3(0.14) * pow(d1, 20.0);
+      gl_FragColor = vec4(col, 1.0);
+    }
+  `));
+  gl.linkProgram(prog);
+  gl.useProgram(prog);
+
+  const aPos = gl.getAttribLocation(prog, "aPos");
+  const aNrm = gl.getAttribLocation(prog, "aNrm");
+  const uMvp = gl.getUniformLocation(prog, "uMvp");
+  const uModel = gl.getUniformLocation(prog, "uModel");
+  const uBaseColor = gl.getUniformLocation(prog, "uBaseColor");
+  const uUnlit = gl.getUniformLocation(prog, "uUnlit");
+
+  let modelData = null;
+  let wireframe = false;
+  let autoSpin = true;
+  let yaw = 0.65, pitch = 0.42, dist = 2.6, panX = 0, panY = 0;
+
+  // Zemin ızgarası çizgilerini oluştur
+  const gridVerts = [];
+  for (let i = -5; i <= 5; i++) {
+    const t = i * 0.2;
+    gridVerts.push(t, -0.52, -1.0, t, -0.52, 1.0);
+    gridVerts.push(-1.0, -0.52, t, 1.0, -0.52, t);
+  }
+  const gridBuf = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, gridBuf);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(gridVerts), gl.STATIC_DRAW);
+
+  const posBuf = gl.createBuffer();
+  const nrmBuf = gl.createBuffer();
+  const wireBuf = gl.createBuffer();
+  let vertexCount = 0;
+  let wireCount = 0;
+
+  btnWire.onclick = () => { wireframe = !wireframe; btnWire.classList.toggle("active", wireframe); };
+  btnSpin.onclick = () => { autoSpin = !autoSpin; btnSpin.classList.toggle("active", autoSpin); };
+  btnReset.onclick = () => { yaw = 0.65; pitch = 0.42; dist = 2.6; panX = 0; panY = 0; };
+  canvas.ondblclick = btnReset.onclick;
+
+  let dragMode = 0, lastX = 0, lastY = 0;
+  canvas.oncontextmenu = e => e.preventDefault();
+  canvas.onpointerdown = e => {
+    canvas.setPointerCapture(e.pointerId);
+    dragMode = e.button === 2 || e.shiftKey ? 2 : 1;
+    lastX = e.clientX; lastY = e.clientY;
+    autoSpin = false; btnSpin.classList.remove("active");
+  };
+  canvas.onpointermove = e => {
+    if (!dragMode) return;
+    const dx = e.clientX - lastX, dy = e.clientY - lastY;
+    lastX = e.clientX; lastY = e.clientY;
+    if (dragMode === 1) {
+      yaw -= dx * 0.01;
+      pitch = Math.max(-1.48, Math.min(1.48, pitch + dy * 0.01));
+    } else {
+      panX -= dx * 0.0025 * dist;
+      panY += dy * 0.0025 * dist;
+    }
+  };
+  canvas.onpointerup = () => { dragMode = 0; };
+  canvas.onwheel = e => {
+    e.preventDefault();
+    dist = Math.max(0.65, Math.min(10.0, dist * (e.deltaY > 0 ? 1.12 : 0.89)));
+  };
+
+  function setupGeometry(geom) {
+    const p = geom.positions, n = geom.normals;
+    if (!p || p.length < 9) throw new Error(tr.empty);
+    // Modeli birim küp içine merkezle ve ölçekle
+    let minX=Infinity, minY=Infinity, minZ=Infinity, maxX=-Infinity, maxY=-Infinity, maxZ=-Infinity;
+    for (let i = 0; i < p.length; i += 3) {
+      if (p[i]<minX) minX=p[i]; if (p[i]>maxX) maxX=p[i];
+      if (p[i+1]<minY) minY=p[i+1]; if (p[i+1]>maxY) maxY=p[i+1];
+      if (p[i+2]<minZ) minZ=p[i+2]; if (p[i+2]>maxZ) maxZ=p[i+2];
+    }
+    const cx = (minX+maxX)/2, cy = (minY+maxY)/2, cz = (minZ+maxZ)/2;
+    const span = Math.max(maxX-minX, maxY-minY, maxZ-minZ) || 1;
+    const scale = 1.45 / span;
+    for (let i = 0; i < p.length; i += 3) {
+      p[i] = (p[i]-cx)*scale; p[i+1] = (p[i+1]-cy)*scale; p[i+2] = (p[i+2]-cz)*scale;
+    }
+
+    vertexCount = p.length / 3;
+    gl.bindBuffer(gl.ARRAY_BUFFER, posBuf);
+    gl.bufferData(gl.ARRAY_BUFFER, p, gl.STATIC_DRAW);
+    gl.bindBuffer(gl.ARRAY_BUFFER, nrmBuf);
+    gl.bufferData(gl.ARRAY_BUFFER, n, gl.STATIC_DRAW);
+
+    // Tel kafes için üçgen kenarlarını oluştur (performans sınırı ile)
+    const maxWireTris = Math.min(vertexCount / 3, 50000);
+    const lines = new Float32Array(maxWireTris * 18);
+    for (let t = 0; t < maxWireTris; t++) {
+      const i = t * 9, o = t * 18;
+      lines[o]=p[i]; lines[o+1]=p[i+1]; lines[o+2]=p[i+2]; lines[o+3]=p[i+3]; lines[o+4]=p[i+4]; lines[o+5]=p[i+5];
+      lines[o+6]=p[i+3]; lines[o+7]=p[i+4]; lines[o+8]=p[i+5]; lines[o+9]=p[i+6]; lines[o+10]=p[i+7]; lines[o+11]=p[i+8];
+      lines[o+12]=p[i+6]; lines[o+13]=p[i+7]; lines[o+14]=p[i+8]; lines[o+15]=p[i]; lines[o+16]=p[i+1]; lines[o+17]=p[i+2];
+    }
+    wireCount = maxWireTris * 6;
+    gl.bindBuffer(gl.ARRAY_BUFFER, wireBuf);
+    gl.bufferData(gl.ARRAY_BUFFER, lines, gl.STATIC_DRAW);
+
+    metaEl.textContent = ext.toUpperCase() + " · " + Math.floor(vertexCount / 3).toLocaleString() + " " + tr.tris;
+    modelData = true;
+  }
+
+  function render() {
+    const dpr = window.devicePixelRatio || 1;
+    const w = Math.max(1, Math.floor(canvas.clientWidth * dpr));
+    const h = Math.max(1, Math.floor(canvas.clientHeight * dpr));
+    if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+    gl.viewport(0, 0, w, h);
+
+    const isLight = theme === "light";
+    gl.clearColor(isLight ? 0.945 : 0.118, isLight ? 0.953 : 0.125, isLight ? 0.965 : 0.141, 1.0);
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+    gl.enable(gl.DEPTH_TEST);
+
+    if (autoSpin) yaw += 0.008;
+    const cp = Math.cos(pitch), sp = Math.sin(pitch);
+    const cy = Math.cos(yaw), sy = Math.sin(yaw);
+    const eye = [panX + dist * cp * sy, panY + dist * sp, dist * cp * cy];
+    const proj = m4Perspective(0.72, w / h, 0.05, 50.0);
+    const view = m4LookAt(eye, [panX, panY, 0], [0, 1, 0]);
+    const vp = m4Mul(proj, view);
+    const ident = m4Identity();
+
+    // Zemin ızgarası
+    gl.uniformMatrix4fv(uMvp, false, vp);
+    gl.uniformMatrix4fv(uModel, false, ident);
+    gl.uniform1f(uUnlit, 1.0);
+    gl.uniform3fv(uBaseColor, isLight ? [0.76, 0.79, 0.83] : [0.23, 0.25, 0.29]);
+    gl.bindBuffer(gl.ARRAY_BUFFER, gridBuf);
+    gl.enableVertexAttribArray(aPos);
+    gl.vertexAttribPointer(aPos, 3, gl.FLOAT, false, 0, 0);
+    gl.disableVertexAttribArray(aNrm);
+    gl.drawArrays(gl.LINES, 0, gridVerts.length / 3);
+
+    if (modelData) {
+      gl.uniform1f(uUnlit, wireframe ? 1.0 : 0.0);
+      gl.uniform3fv(uBaseColor, isLight ? [0.22, 0.49, 0.78] : [0.45, 0.69, 0.94]);
+      if (wireframe) {
+        gl.bindBuffer(gl.ARRAY_BUFFER, wireBuf);
+        gl.vertexAttribPointer(aPos, 3, gl.FLOAT, false, 0, 0);
+        gl.drawArrays(gl.LINES, 0, wireCount);
+      } else {
+        gl.bindBuffer(gl.ARRAY_BUFFER, posBuf);
+        gl.vertexAttribPointer(aPos, 3, gl.FLOAT, false, 0, 0);
+        gl.bindBuffer(gl.ARRAY_BUFFER, nrmBuf);
+        gl.enableVertexAttribArray(aNrm);
+        gl.vertexAttribPointer(aNrm, 3, gl.FLOAT, false, 0, 0);
+        gl.drawArrays(gl.TRIANGLES, 0, vertexCount);
+      }
+    }
+    requestAnimationFrame(render);
+  }
+
+  (async function load() {
+    try {
+      const resp = await fetch(src);
+      if (!resp.ok) throw new Error("HTTP " + resp.status);
+      const buf = await resp.arrayBuffer();
+      let geom;
+      if (ext === "stl") geom = parseSTL(buf);
+      else if (ext === "obj") geom = parseOBJ(buf);
+      else if (ext === "ply") geom = parsePLY(buf);
+      else if (ext === "glb") geom = await parseGLTF(buf, true);
+      else if (ext === "gltf") geom = await parseGLTF(buf, false);
+      else throw new Error("Unsupported format: " + ext);
+      setupGeometry(geom);
+      requestAnimationFrame(render);
+    } catch (e) {
+      showError(tr.fail + (e && e.message ? e.message : String(e)));
+    }
+  })();
+})();
+</script>
+</body>
+</html>

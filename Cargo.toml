@@ -11,8 +11,11 @@ resvg = { version = "0.48.1", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 semver = "1"
+sevenz-rust2 = { version = "0.27", default-features = false, features = ["aes256", "bzip2", "deflate", "ppmd", "util"] }
 tempfile = "3"
+unrar = "0.5.8"
 url = "2.5"
+zip = { version = "9.9", default-features = false, features = ["deflate-flate2", "bzip2-rs", "aes-crypto", "chrono"] }
 
 [target.'cfg(windows)'.dependencies]
 clipboard-win = "5.4.3"

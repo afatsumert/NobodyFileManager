@@ -57,22 +57,7 @@ def entry(name, directory, size, modified=None):
         return {"name": name, "directory": directory, "size": size, "modified": modified}
 
 
-def entries(ftp):
-    try:
-        result = []
-        for name, facts in ftp.mlsd(facts=["type", "size", "modify"]):
-            kind = facts.get("type", "").lower()
-            if kind in {"cdir", "pdir"}:
-                continue
-            size = facts.get("size", "")
-            modify = facts.get("modify") or None
-            item = entry(name, kind == "dir", int(size) if size.isdecimal() else None, modify)
-            if item is not None:
-                result.append(item)
-        return result
-    except ftplib.error_perm as err:
-        if str(err)[:3] not in {"500", "501", "502", "504", "550"}:
-            raise
+def _parse_list_lines(ftp, command):
     result = []
     unrecognized = False
 
@@ -90,10 +75,35 @@ def entries(ftp):
         if item is not None:
             result.append(item)
 
-    ftp.retrlines("LIST", read)
+    ftp.retrlines(command, read)
     if unrecognized and not result:
         raise ValueError(message_text("python_ftp_listing_format"))
     return result
+
+
+def entries(ftp, show_all=False):
+    try:
+        result = []
+        for name, facts in ftp.mlsd(facts=["type", "size", "modify"]):
+            kind = facts.get("type", "").lower()
+            if kind in {"cdir", "pdir"}:
+                continue
+            size = facts.get("size", "")
+            modify = facts.get("modify") or None
+            item = entry(name, kind == "dir", int(size) if size.isdecimal() else None, modify)
+            if item is not None:
+                result.append(item)
+        return result
+    except ftplib.error_perm as err:
+        if str(err)[:3] not in {"500", "501", "502", "504", "550"}:
+            raise
+    # Silme sırasında gizli nokta dosyalarını da görebilmek için önce LIST -a denenir.
+    if show_all:
+        try:
+            return _parse_list_lines(ftp, "LIST -a")
+        except ftplib.error_perm:
+            pass
+    return _parse_list_lines(ftp, "LIST")
 
 
 def current_listing(ftp):
@@ -251,6 +261,80 @@ def upload(ftp, request):
     return listing
 
 
+def delete_directory(ftp, target):
+    if not target or target.strip() in {"", "/", "."}:
+        raise ValueError(message_text("python_ftp_invalid_name"))
+    origin = ftp.pwd()
+
+    # Sunucu dolu klasörde RMD'yi reddedebileceği için içeriği özyinelemeli olarak temizler.
+    def remove_dir_cmd(real_path):
+        try:
+            ftp.rmd(real_path)
+            return
+        except ftplib.error_perm:
+            base = posixpath.basename(real_path.rstrip("/"))
+            if base and base != real_path:
+                ftp.rmd(base)
+                return
+            raise
+
+    def remove_tree(path, visited):
+        try:
+            ftp.rmd(path)
+            return
+        except ftplib.error_perm:
+            pass
+
+        ftp.cwd(path)
+        real = ftp.pwd()
+        if real in {"", "/"} or real in visited or len(visited) >= 128:
+            raise ValueError(message_text("python_ftp_invalid_name"))
+        next_visited = visited | {real}
+
+        for item in entries(ftp, show_all=True):
+            child_name = item["name"]
+            if item["directory"]:
+                try:
+                    remove_tree(posixpath.join(real, child_name), next_visited)
+                except ftplib.error_perm:
+                    # Bazı sunucularda dizin gibi görünen sembolik bağlar dosya gibi silinebilir.
+                    ftp.cwd(real)
+                    ftp.delete(child_name)
+            else:
+                ftp.delete(child_name)
+
+        parent = posixpath.dirname(real.rstrip("/")) or "/"
+        ftp.cwd(parent)
+        try:
+            remove_dir_cmd(real)
+        except ftplib.error_perm:
+            # LIST -a göstermeyen sunucular için kalan gizli dosyaları NLST -a ile temizlemeyi dener.
+            ftp.cwd(real)
+            try:
+                extras = ftp.nlst("-a")
+            except ftplib.all_errors:
+                extras = []
+            for raw_name in extras:
+                base = posixpath.basename(raw_name.rstrip("/"))
+                if base in {"", ".", ".."}:
+                    continue
+                try:
+                    ftp.delete(base)
+                except ftplib.all_errors:
+                    remove_tree(posixpath.join(real, base), next_visited)
+                    ftp.cwd(real)
+            ftp.cwd(parent)
+            remove_dir_cmd(real)
+
+    try:
+        remove_tree(target, set())
+    finally:
+        try:
+            ftp.cwd(origin)
+        except ftplib.all_errors:
+            pass
+
+
 def main():
     global messages
     profile = json.loads(sys.stdin.readline())
@@ -281,7 +365,7 @@ def main():
                 response = current_listing(ftp)
             elif op == "delete":
                 if request.get("directory"):
-                    ftp.rmd(request["path"])
+                    delete_directory(ftp, request["path"])
                 else:
                     ftp.delete(request["path"])
                 response = current_listing(ftp)

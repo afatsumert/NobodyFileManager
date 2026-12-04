@@ -1,4 +1,4 @@
-use crate::i18n::{text as tr};
+use crate::{i18n::text as tr, icons::{self, Icon}};
 use eframe::egui::{
     self, Button, Id, Key, Modifiers, Sense, TextEdit, TextStyle, Ui,
     text::{CCursor, CCursorRange},
@@ -169,10 +169,10 @@ impl AddressBar {
         }
         let text = self.edit.as_mut()?;
         let id = Id::new(("address-editor", tab_id));
-        let width = (ui.available_width() - 54.0).max(1.0);
+        let width = (ui.available_width() - 28.0 - ui.spacing().item_spacing.x).max(1.0);
         let mut output = TextEdit::singleline(text).id(id).desired_width(width).min_size(vec2(width, 26.0))
             .hint_text(tr("folder_path")).show(ui);
-        let go = ui.button(tr("go"));
+        let go = icons::button(ui, Icon::Go, tr("go"), Some("Enter"), true, false);
         if std::mem::take(&mut self.focus_edit) {
             output.response.request_focus();
             output.state.cursor.set_char_range(Some(CCursorRange::two(

@@ -1,9 +1,11 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod address_bar;
+mod archive;
 mod backdrop;
 mod browser;
 mod chrome;
+mod details_pane;
 mod display;
 mod file_art;
 mod favorites;
@@ -21,6 +23,7 @@ mod image_previews;
 mod inline_rename;
 mod python_runtime;
 mod search;
+mod session;
 mod shortcuts;
 mod terminal;
 mod theme;
@@ -46,20 +49,26 @@ use shortcuts::PendingShortcut;
 use std::{
     cell::Cell,
     collections::BTreeSet,
-    env, io,
+    env, fs, io,
     os::windows::ffi::OsStrExt,
     path::{Path, PathBuf},
     ptr::null,
     rc::Rc,
-    time::Duration,
+    sync::mpsc,
+    thread,
+    time::{Duration, Instant},
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows_sys::Win32::{
+    Foundation::POINT,
+    Graphics::Gdi::ScreenToClient,
     Storage::FileSystem::GetLogicalDrives,
     UI::{
-        Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL},
+        Input::KeyboardAndMouse::{GetAsyncKeyState, GetKeyState, VK_CONTROL, VK_LBUTTON, VK_RBUTTON},
         Shell::ShellExecuteW,
-        WindowsAndMessaging::{MSG, SW_SHOWNORMAL, WM_KEYDOWN},
+        WindowsAndMessaging::{
+            GetCursorPos, GetSystemMetrics, MSG, SM_SWAPBUTTON, SW_SHOWNORMAL, WM_KEYDOWN,
+        },
     },
 };
 use winit::platform::windows::EventLoopBuilderExtWindows;
@@ -113,8 +122,55 @@ enum FileDragButton {
     Secondary,
 }
 
+// Sürüklenen dosyaların bırakılacağı hazır WebView2 hedef bölme bilgisi.
+#[derive(Clone)]
+struct WebDropTarget {
+    pane_id: u64,
+    title: String,
+    css_x: f32,
+    css_y: f32,
+    skipped_dirs: bool,
+}
+
+// Yerel sürükleme WebView2 üzerindeyken gönderilen canlı CDP dragEnter/dragOver durumunu izler.
+#[derive(Clone)]
+struct ActiveWebDrag {
+    pane_id: u64,
+    css_x: f32,
+    css_y: f32,
+    entered_at: Instant,
+    last_over: Instant,
+}
+
+// FTP'den geçici klasöre indirildikten sonra web sayfasına bırakılacak aktarım görevi.
+struct PendingWebDrop {
+    pane_id: u64,
+    title: String,
+    css_x: f32,
+    css_y: f32,
+    summary: String,
+    skipped_dirs: bool,
+    temp_dir: PathBuf,
+    rx: mpsc::Receiver<io::Result<Vec<PathBuf>>>,
+}
+
+// dragEnter sonrasında sayfanın drop olayını kabul etmesi için kısa gecikmeyle gönderilen bırakma.
+struct ScheduledWebDrop {
+    pane_id: u64,
+    title: String,
+    css_x: f32,
+    css_y: f32,
+    summary: String,
+    skipped_dirs: bool,
+    paths: Vec<PathBuf>,
+    fire_at: Instant,
+}
+
 struct FileDrag {
     paths: Vec<PathBuf>,
+    // WebView2 bırakmaları için başlangıçta bir kez filtrelenen yerel dosya yolları.
+    local_files: Vec<PathBuf>,
+    local_has_dirs: bool,
     button: FileDragButton,
     source_pane: u64,
     cross_pane: bool,
@@ -122,6 +178,8 @@ struct FileDrag {
     target_label: Option<String>,
     ftp_source: Option<file_ops::RemoteCopy>,
     ftp_target: Option<(u64, String)>,
+    web_target: Option<WebDropTarget>,
+    active_web_drag: Option<ActiveWebDrag>,
 }
 
 struct DropMenu {
@@ -143,14 +201,112 @@ fn file_drag_button(response: &Response) -> Option<FileDragButton> {
     else { None }
 }
 
+// Yerel yollardan yalnızca WebView2'ye bırakılabilen normal dosyaları ayırır.
+fn filter_local_files_for_web(paths: &[PathBuf]) -> (Vec<PathBuf>, bool) {
+    let mut files = Vec::with_capacity(paths.len());
+    let mut has_dirs = false;
+    for path in paths {
+        if path.is_file() {
+            files.push(path.clone());
+        } else {
+            has_dirs = true;
+        }
+    }
+    (files, has_dirs)
+}
+
+// FTP seçiminden yalnızca WebView2'ye yüklenebilecek dosyaları ayırır.
+fn filter_ftp_items_for_web(source: &file_ops::RemoteCopy) -> (Vec<file_ops::RemoteItem>, bool) {
+    let mut files = Vec::with_capacity(source.items.len());
+    let mut has_dirs = false;
+    for item in &source.items {
+        if item.directory {
+            has_dirs = true;
+        } else {
+            files.push(item.clone());
+        }
+    }
+    (files, has_dirs)
+}
+
+fn summarize_web_drop_names<'a>(names: impl IntoIterator<Item = &'a str>, count: usize) -> String {
+    let mut iter = names.into_iter();
+    if count == 1 && let Some(first) = iter.next() {
+        first.to_owned()
+    } else {
+        trf("items_3", &[("0", format!("{count}"))])
+    }
+}
+
 impl FileDrag {
+    // Yerel dosya listesinden yeni bir sürükleme oturumu oluşturur.
+    fn from_local(paths: Vec<PathBuf>, source_pane: u64, button: FileDragButton) -> Self {
+        let (local_files, local_has_dirs) = filter_local_files_for_web(&paths);
+        Self {
+            paths,
+            local_files,
+            local_has_dirs,
+            button,
+            source_pane,
+            cross_pane: false,
+            target: None,
+            target_label: None,
+            ftp_source: None,
+            ftp_target: None,
+            web_target: None,
+            active_web_drag: None,
+        }
+    }
+
     fn from_ftp(source: file_ops::RemoteCopy, source_pane: u64, button: FileDragButton) -> Self {
-        Self { paths: Vec::new(), button, source_pane, cross_pane: false, target: None,
-            target_label: None, ftp_source: Some(source), ftp_target: None }
+        Self {
+            paths: Vec::new(),
+            local_files: Vec::new(),
+            local_has_dirs: false,
+            button,
+            source_pane,
+            cross_pane: false,
+            target: None,
+            target_label: None,
+            ftp_source: Some(source),
+            ftp_target: None,
+            web_target: None,
+            active_web_drag: None,
+        }
     }
 
     fn is_local(&self) -> bool { self.ftp_source.is_none() }
     fn crosses_ftp(&self) -> bool { !self.is_local() || self.ftp_target.is_some() }
+
+    // Web sayfasına bırakılabilecek dosya sayısını ve atlanan klasör olup olmadığını döndürür.
+    fn web_has_skipped_dirs(&self) -> bool {
+        if self.is_local() {
+            self.local_has_dirs
+        } else {
+            self.ftp_source
+                .as_ref()
+                .is_some_and(|source| source.items.iter().any(|item| item.directory))
+        }
+    }
+
+    // Web sayfasına bırakılacak dosyalar için kısa özet metni üretir.
+    fn web_summary(&self) -> String {
+        if let Some(source) = &self.ftp_source {
+            let count = source.items.iter().filter(|item| !item.directory).count();
+            if count == 0 {
+                return self.summary();
+            }
+            return summarize_web_drop_names(
+                source.items.iter().filter(|item| !item.directory).map(|item| item.name.as_str()),
+                count,
+            );
+        }
+        if self.local_files.is_empty() {
+            self.summary()
+        } else {
+            drag_summary(&self.local_files)
+        }
+    }
 
     fn set_ftp_target(&mut self, pane: u64, path: String, label: String) {
         self.target = None;
@@ -236,6 +392,10 @@ struct Nfm {
     drag_reorder: Option<DragReorder>,
     file_drag: Option<FileDrag>,
     drop_menu: Option<DropMenu>,
+    web_drop: Option<PendingWebDrop>,
+    scheduled_web_drop: Option<ScheduledWebDrop>,
+    web_drop_seq: u64,
+    web_tab_hover: Option<(usize, Instant)>,
     settings: Option<PathBuf>,
     settings_error: Option<String>,
     view: View,
@@ -249,6 +409,11 @@ struct Nfm {
     operation: Option<file_ops::Pending>,
     operation_notice: Option<String>,
     file_prompt: Option<Prompt>,
+    archive_op: Option<archive::PendingArchiveOp>,
+    extract_dialog: Option<archive::ExtractDialog>,
+    compress_dialog: Option<archive::CompressDialog>,
+    archive_password_dialog: Option<archive::PasswordDialog>,
+    details_pane: details_pane::DetailsPane,
     terminal: terminal::Pane,
     window: Rc<Cell<isize>>,
     window_corners: chrome::WindowCorners,
@@ -256,12 +421,17 @@ struct Nfm {
     backdrop: backdrop::Backdrop,
     paste_pressed: Rc<Cell<bool>>,
     picker_sections: SplitPickerSections,
+    close_confirm: bool,
+    remember_session_on_close: bool,
+    allow_close: bool,
+    restore_session_prompt: Option<session::SavedSession>,
 }
 
 struct Tab {
     id: u64,
     remote: Option<ftp::RemoteTab>,
     web: Option<web::Tab>,
+    archive: Option<archive::ArchiveTab>,
     browser: Browser,
     address: AddressBar,
     query: String,
@@ -357,10 +527,24 @@ impl Nfm {
         }
 
         let start = cli_start
+            .clone()
             .or_else(|| display.startup_folder().filter(|path| path.is_dir()))
             .or_else(|| home.clone())
             .or_else(|| env::current_dir().ok());
+        // Belirli bir klasör argümanıyla açılmadıysa önceki oturum sorusunu hazırlar.
+        let restore_session_prompt = if cli_start.is_none() {
+            settings
+                .as_deref()
+                .and_then(|directory| session::SavedSession::read(directory).ok().flatten())
+        } else {
+            None
+        };
 
+        if let Some(directory) = settings.as_deref()
+            && let Err(error) = web::load_devices(&cc.egui_ctx, directory)
+        {
+            settings_error = Some(trf("responsive_devices_load_error", &[("error", error.to_string())]));
+        }
         let web_bookmarks = match settings.as_deref().map(web::Bookmark::read).transpose() {
             Ok(bookmarks) => bookmarks.unwrap_or_default(),
             Err(error) => {
@@ -368,6 +552,10 @@ impl Nfm {
                 Vec::new()
             }
         };
+        // Önceki oturumlardan kalan eski web sürükleme geçici klasörlerini arka planda temizler.
+        thread::spawn(|| {
+            cleanup_stale_web_drop_dirs(Duration::from_secs(12 * 3600));
+        });
         Self {
             tabs: vec![Tab::new(0, start, display.show_hidden)],
             active: 0,
@@ -383,6 +571,10 @@ impl Nfm {
             drag_reorder: None,
             file_drag: None,
             drop_menu: None,
+            web_drop: None,
+            scheduled_web_drop: None,
+            web_drop_seq: 0,
+            web_tab_hover: None,
             settings,
             settings_error,
             view,
@@ -396,6 +588,11 @@ impl Nfm {
             operation: None,
             operation_notice: None,
             file_prompt: None,
+            archive_op: None,
+            extract_dialog: None,
+            compress_dialog: None,
+            archive_password_dialog: None,
+            details_pane: details_pane::DetailsPane::default(),
             terminal: terminal::Pane::default(),
             window,
             window_corners: chrome::WindowCorners::default(),
@@ -403,18 +600,20 @@ impl Nfm {
             backdrop: backdrop::Backdrop::install(&cc.egui_ctx),
             paste_pressed,
             picker_sections: SplitPickerSections::default(),
+            close_confirm: false,
+            remember_session_on_close: true,
+            allow_close: false,
+            restore_session_prompt,
         }
     }
 
     fn default_start_folder(&self) -> Option<PathBuf> {
         let browser = &self.tabs[self.active].active_pane().browser;
-        browser
+        let active_folder = browser
             .path()
             .or_else(|| browser.loading())
-            .map(Path::to_path_buf)
-            .or_else(|| self.display.startup_folder().filter(|path| path.is_dir()))
-            .or_else(|| self.home.clone())
-            .or_else(|| env::current_dir().ok())
+            .map(Path::to_path_buf);
+        resolve_new_tab_folder(self.display.startup_folder(), active_folder, self.home.clone())
     }
 
     fn new_tab(&mut self) {
@@ -426,6 +625,12 @@ impl Nfm {
         self.tabs.push(Tab::new(self.next_tab_id, start, self.display.show_hidden));
         self.next_tab_id += 1;
         self.active = self.tabs.len() - 1;
+    }
+
+    // Arşiv dosyasını yeni bir dahili sekmede açar.
+    fn add_archive_tab(&mut self, archive_path: PathBuf, ctx: &egui::Context) {
+        self.add_tab(None);
+        self.tabs[self.active].open_archive(archive_path, ctx);
     }
 
     fn new_web_tab(&mut self) {
@@ -482,6 +687,38 @@ impl Nfm {
             None => Tab::new_picker(self.next_tab_id, self.display.show_hidden),
         };
         self.next_tab_id += 1;
+        self.tabs[self.active].open_split_with(secondary);
+    }
+
+    // Arşiv dosyasını yan bölmede (bölünmüş görünümde) açar.
+    fn open_archive_in_split(&mut self, archive_path: PathBuf, ctx: &egui::Context) {
+        let active_tab = &mut self.tabs[self.active];
+        if let Some(mut split) = active_tab.split.take() {
+            match split.active {
+                ActivePane::Primary => {
+                    if split.secondary.remote.is_none() && split.secondary.web.is_none() {
+                        split.secondary.open_archive(archive_path, ctx);
+                    } else {
+                        let mut pane = Tab::new(self.next_tab_id, None, self.display.show_hidden);
+                        self.next_tab_id += 1;
+                        pane.open_archive(archive_path, ctx);
+                        split.secondary = Box::new(pane);
+                    }
+                    split.active = ActivePane::Secondary;
+                }
+                ActivePane::Secondary => {
+                    if active_tab.remote.is_none() && active_tab.web.is_none() {
+                        active_tab.open_archive(archive_path, ctx);
+                    }
+                    split.active = ActivePane::Primary;
+                }
+            }
+            active_tab.split = Some(split);
+            return;
+        }
+        let mut secondary = Tab::new(self.next_tab_id, None, self.display.show_hidden);
+        self.next_tab_id += 1;
+        secondary.open_archive(archive_path, ctx);
         self.tabs[self.active].open_split_with(secondary);
     }
 
@@ -582,7 +819,10 @@ impl Nfm {
 
     fn close_tab(&mut self, index: usize) {
         if self.tabs.len() == 1 {
-            if self.tabs[index].remote.is_some() || self.tabs[index].web.is_some() {
+            if self.tabs[index].remote.is_some()
+                || self.tabs[index].web.is_some()
+                || self.tabs[index].archive.is_some()
+            {
                 self.new_tab();
                 self.close_tab(index);
             }
@@ -591,6 +831,271 @@ impl Nfm {
         self.tabs.remove(index);
         if index < self.active || self.active == self.tabs.len() {
             self.active -= 1;
+        }
+    }
+
+    // Tek bir bölmenin açık konumunu kalıcı oturum kaydına dönüştürür.
+    fn capture_pane(pane: &Tab) -> Option<session::SavedPane> {
+        if let Some(web) = &pane.web {
+            return web.current_url().map(|url| session::SavedPane::Web {
+                url,
+                title: web.title().to_owned(),
+            });
+        }
+        if let Some(remote) = &pane.remote {
+            return Some(session::SavedPane::Ftp {
+                server: remote.profile.name.clone(),
+                path: remote.current_path(),
+            });
+        }
+        if let Some(archive) = &pane.archive {
+            return Some(session::SavedPane::Archive {
+                archive_path: archive.archive_path().to_path_buf(),
+            });
+        }
+        pane.browser
+            .path()
+            .or_else(|| pane.browser.loading())
+            .map(|path| session::SavedPane::Local {
+                path: path.to_path_buf(),
+            })
+    }
+
+    // Tüm açık sekmeleri ve bölünmüş düzenleri oturum yapısına aktarır.
+    fn capture_session(&self) -> session::SavedSession {
+        let mut tabs = Vec::with_capacity(self.tabs.len());
+        let mut active = 0_usize;
+        for (index, tab) in self.tabs.iter().enumerate() {
+            let primary = Self::capture_pane(tab);
+            let split = tab.split.as_ref().and_then(|split| {
+                Self::capture_pane(&split.secondary).map(|secondary| session::SavedSplit {
+                    secondary,
+                    direction: match split.direction {
+                        SplitDirection::Horizontal => session::SavedSplitDirection::Horizontal,
+                        SplitDirection::Vertical => session::SavedSplitDirection::Vertical,
+                    },
+                    ratio: split.ratio,
+                    active: match split.active {
+                        ActivePane::Primary => session::SavedActivePane::Primary,
+                        ActivePane::Secondary => session::SavedActivePane::Secondary,
+                    },
+                })
+            });
+            let saved_tab = match (primary, split) {
+                (Some(primary), split) => Some(session::SavedTab { primary, split }),
+                (None, Some(split)) => Some(session::SavedTab {
+                    primary: split.secondary,
+                    split: None,
+                }),
+                (None, None) => None,
+            };
+            if let Some(saved_tab) = saved_tab {
+                if index == self.active {
+                    active = tabs.len();
+                }
+                tabs.push(saved_tab);
+            }
+        }
+        session::SavedSession { tabs, active }
+    }
+
+    // Kullanıcı tercihine göre son oturumu diske kaydeder veya mevcut oturum kaydını temizler.
+    fn save_session(&mut self) {
+        let Some(directory) = self.settings.as_deref() else { return };
+        if self.remember_session_on_close {
+            if let Err(error) = self.capture_session().save(directory) {
+                self.settings_error = Some(error.to_string());
+            }
+        } else {
+            session::SavedSession::clear(directory);
+        }
+    }
+
+    // Kaydedilmiş bölme bilgisinden yeni bir Tab örneği oluşturur.
+    fn build_pane_from_saved(
+        &mut self,
+        saved: session::SavedPane,
+        ctx: &egui::Context,
+    ) -> Option<Tab> {
+        let id = self.next_tab_id;
+        let show_hidden = self.display.show_hidden;
+        match saved {
+            session::SavedPane::Local { path } => {
+                if !path.is_dir() {
+                    return None;
+                }
+                self.next_tab_id += 1;
+                Some(Tab::new(id, Some(path), show_hidden))
+            }
+            session::SavedPane::Web { url, .. } => {
+                self.next_tab_id += 1;
+                let mut tab = Tab::new(id, None, show_hidden);
+                let mut web_tab = web::Tab::new();
+                web_tab.open_url(self.window.get(), self.settings.as_deref(), &url);
+                tab.web = Some(web_tab);
+                Some(tab)
+            }
+            session::SavedPane::Ftp { server, path } => {
+                let profile = self
+                    .ftp_servers
+                    .iter()
+                    .find(|profile| profile.name == server)
+                    .cloned()?;
+                self.next_tab_id += 1;
+                let mut tab = Tab::new(id, None, show_hidden);
+                tab.remote = Some(ftp::RemoteTab::new_at(profile, path, ctx));
+                Some(tab)
+            }
+            session::SavedPane::Archive { archive_path } => {
+                if archive_path.is_file() {
+                    self.next_tab_id += 1;
+                    let mut tab = Tab::new(id, None, show_hidden);
+                    tab.open_archive(archive_path, ctx);
+                    Some(tab)
+                } else {
+                    let parent = archive_path.parent().filter(|path| path.is_dir())?;
+                    self.next_tab_id += 1;
+                    Some(Tab::new(id, Some(parent.to_path_buf()), show_hidden))
+                }
+            }
+        }
+    }
+
+    // Önceki oturumda kaydedilmiş tüm geçerli sekmeleri geri yükler.
+    fn apply_saved_session(&mut self, saved: session::SavedSession, ctx: &egui::Context) {
+        let mut restored = Vec::with_capacity(saved.tabs.len());
+        let mut restored_active = 0_usize;
+        for (index, saved_tab) in saved.tabs.into_iter().enumerate() {
+            let primary = self.build_pane_from_saved(saved_tab.primary, ctx);
+            let split = saved_tab.split.and_then(|saved_split| {
+                self.build_pane_from_saved(saved_split.secondary, ctx).map(|secondary| {
+                    SplitState {
+                        secondary: Box::new(secondary),
+                        direction: match saved_split.direction {
+                            session::SavedSplitDirection::Horizontal => SplitDirection::Horizontal,
+                            session::SavedSplitDirection::Vertical => SplitDirection::Vertical,
+                        },
+                        ratio: saved_split.ratio.clamp(0.15, 0.85),
+                        active: match saved_split.active {
+                            session::SavedActivePane::Primary => ActivePane::Primary,
+                            session::SavedActivePane::Secondary => ActivePane::Secondary,
+                        },
+                        last_rects: None,
+                    }
+                })
+            });
+            let tab = match (primary, split) {
+                (Some(mut tab), split) => {
+                    tab.split = split;
+                    Some(tab)
+                }
+                (None, Some(split)) => Some(*split.secondary),
+                (None, None) => None,
+            };
+            if let Some(tab) = tab {
+                if index == saved.active {
+                    restored_active = restored.len();
+                }
+                restored.push(tab);
+            }
+        }
+        if !restored.is_empty() {
+            self.tabs = restored;
+            self.active = restored_active.min(self.tabs.len() - 1);
+            self.revealed_tab = Some(self.tabs[self.active].id);
+        }
+    }
+
+    // Birden fazla sekme açıkken pencere kapatılmak istendiğinde onay penceresi gösterir.
+    fn show_close_confirm_modal(&mut self, ctx: &egui::Context) {
+        if !self.close_confirm {
+            return;
+        }
+        let tab_count = self.tabs.len();
+        let (action, should_close) = glass::modal(ctx, Id::new("close-confirm-modal"), 430.0, |ui| {
+            ui.heading(tr("close_tabs_title"));
+            ui.add_space(6.0);
+            ui.label(trf("close_tabs_message", &[("0", format!("{tab_count}"))]));
+            ui.add_space(8.0);
+            ui.checkbox(
+                &mut self.remember_session_on_close,
+                tr("remember_session_on_reopen"),
+            );
+            ui.add_space(12.0);
+            let mut choice = None;
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if glass::danger_button(ui, tr("close_all_tabs"), true).clicked() {
+                    choice = Some(1_u8);
+                }
+                if glass::primary_button(ui, tr("close_current_tab_only"), true).clicked() {
+                    choice = Some(2_u8);
+                }
+                if glass::secondary_button(ui, tr("cancel"), true).clicked() {
+                    choice = Some(0_u8);
+                }
+            });
+            choice
+        });
+        match action {
+            Some(1) => {
+                self.save_session();
+                self.close_confirm = false;
+                self.allow_close = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            Some(2) => {
+                self.close_confirm = false;
+                self.close_tab(self.active);
+            }
+            Some(0) => {
+                self.close_confirm = false;
+            }
+            _ if should_close => {
+                self.close_confirm = false;
+            }
+            _ => {}
+        }
+    }
+
+    // Açılışta önceki oturumdan kalan sekmeleri geri yüklemek isteyip istemediğini sorar.
+    fn show_restore_session_modal(&mut self, ctx: &egui::Context) {
+        let Some(saved) = self.restore_session_prompt.clone() else { return };
+        let tab_count = saved.tabs.len();
+        let (action, should_close) = glass::modal(ctx, Id::new("restore-session-modal"), 440.0, |ui| {
+            ui.heading(tr("restore_session_title"));
+            ui.add_space(6.0);
+            ui.label(trf("restore_session_message", &[("0", format!("{tab_count}"))]));
+            ui.add_space(8.0);
+            for tab in saved.tabs.iter().take(5) {
+                ui.label(format!("• {}", tab.display_label()));
+            }
+            if tab_count > 5 {
+                ui.weak(trf("restore_session_more", &[("0", format!("{}", tab_count - 5))]));
+            }
+            ui.add_space(12.0);
+            let mut choice = None;
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if glass::primary_button(ui, tr("restore_tabs"), true).clicked() {
+                    choice = Some(true);
+                }
+                if glass::secondary_button(ui, tr("start_fresh"), true).clicked() {
+                    choice = Some(false);
+                }
+            });
+            choice
+        });
+        match action {
+            Some(true) => {
+                self.restore_session_prompt = None;
+                self.apply_saved_session(saved, ctx);
+            }
+            Some(false) => {
+                self.restore_session_prompt = None;
+            }
+            None if should_close => {
+                self.restore_session_prompt = None;
+            }
+            None => {}
         }
     }
 
@@ -697,11 +1202,16 @@ impl Nfm {
             self.new_web_tab();
         }
         if ctx.input_mut(|input| input.consume_key(ctrl, Key::N)) {
-            let folder = self.tabs[self.active].active_pane().browser.path().map(Path::to_path_buf);
+            let folder = self.default_start_folder();
             self.open_new_window(folder);
         }
         if ctx.input_mut(|input| input.consume_key(ctrl_shift, Key::D)) {
             self.toggle_split();
+        }
+        let alt = egui::Modifiers::ALT;
+        let alt_shift = egui::Modifiers::ALT | egui::Modifiers::SHIFT;
+        if ctx.input_mut(|input| input.consume_key(alt, Key::P) || input.consume_key(alt_shift, Key::P)) {
+            self.display.details_pane = !self.display.details_pane;
         }
         if ctx.input_mut(|input| input.consume_key(ctrl, Key::W)) {
             self.close_tab(self.active);
@@ -846,7 +1356,9 @@ impl Nfm {
                                     let title = tab.title();
                                     let icon = tab.pane_icon();
                                     let (response, cross, area) = tab_button(
-                                        ui, &title, icon, active, can_close || tab.remote.is_some() || tab.web.is_some(), dragging, 166.0,
+                                        ui, &title, icon, active,
+                                        can_close || tab.remote.is_some() || tab.web.is_some() || tab.archive.is_some(),
+                                        dragging, 166.0,
                                     );
                                     tab_rects.push(area);
                                     let tip = tab.tab_bar_tooltip();
@@ -901,8 +1413,9 @@ impl Nfm {
                 self.active = index;
                 self.drag_reorder = Some(DragReorder::Tab(id));
             }
+            let mut hovered_web_tab = None;
             if let Some(drag) = &mut self.file_drag
-                && let Some(pointer) = ui.input(|input| input.pointer.interact_pos().or_else(|| input.pointer.hover_pos()))
+                && let Some(pointer) = live_drag_pointer(ui.ctx(), self.window.get(), drag.button).1
             {
                 let (ctrl, shift) = ui.input(|input| (input.modifiers.ctrl, input.modifiers.shift));
                 for (index, area) in tab_rects.iter().enumerate() {
@@ -925,7 +1438,37 @@ impl Nfm {
                         paint_drop_highlight(ui.painter(), *area, 10, ui);
                         break;
                     }
+                    // Dosya sürüklerken başka bir web sekmesi başlığının üzerinde beklenirse sekmeyi öne getirir.
+                    if index != self.active
+                        && area.contains(pointer)
+                        && drag.button == FileDragButton::Primary
+                        && self.tabs[index].has_web_pane()
+                    {
+                        hovered_web_tab = Some(index);
+                        paint_drop_highlight(ui.painter(), *area, 10, ui);
+                        break;
+                    }
                 }
+            }
+            if let Some(index) = hovered_web_tab {
+                let now = Instant::now();
+                match self.web_tab_hover {
+                    Some((prev, started)) if prev == index => {
+                        if now.duration_since(started) >= Duration::from_millis(450) {
+                            self.active = index;
+                            self.web_tab_hover = None;
+                            ui.ctx().request_repaint();
+                        } else {
+                            ui.ctx().request_repaint_after(Duration::from_millis(50));
+                        }
+                    }
+                    _ => {
+                        self.web_tab_hover = Some((index, now));
+                        ui.ctx().request_repaint_after(Duration::from_millis(50));
+                    }
+                }
+            } else {
+                self.web_tab_hover = None;
             }
             if let Some(DragReorder::Tab(drag_id)) = self.drag_reorder
                 && ui.input(|input| input.pointer.primary_down())
@@ -1029,6 +1572,33 @@ impl Nfm {
                 if dir_btn.on_hover_text(dir_tip).clicked() {
                     self.toggle_split_direction();
                 }
+            }
+
+            let details_active = self.display.details_pane;
+            let (details_rect, details_btn) = ui.allocate_exact_size(vec2(34.0, 34.0), Sense::click());
+            if details_active {
+                let dark = ui.visuals().dark_mode;
+                let fill = if dark {
+                    Color32::from_rgba_unmultiplied(74, 138, 198, 52)
+                } else {
+                    Color32::from_rgba_unmultiplied(42, 108, 174, 34)
+                };
+                ui.painter().rect_filled(details_rect.shrink(2.0), 8, fill);
+            }
+            let details_color = if details_active {
+                ui.visuals().selection.stroke.color
+            } else {
+                theme::muted(ui)
+            };
+            paint_tab_action(ui, details_rect, &details_btn, Icon::DockRight, details_color, 17.0);
+            let details_tip = if details_active {
+                tr("close_details_pane")
+            } else {
+                tr("open_details_pane")
+            };
+            details_btn.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, details_tip));
+            if details_btn.on_hover_text(details_tip).clicked() {
+                self.display.details_pane = !self.display.details_pane;
             }
         });
     }
@@ -1137,11 +1707,10 @@ impl Nfm {
                 let layout = if compact { Layout::top_down(Align::Center) }
                     else { Layout::left_to_right(Align::Center) };
                 ui.with_layout(layout, |ui| {
-                    let width = if compact { ui.available_width() }
-                        else { ui.available_width() - 28.0 - ui.spacing().item_spacing.x };
-                    let settings = icons::navigation(
-                        ui, Icon::Settings, (!compact).then_some(tr("settings")), tr("settings"), width, false,
-                    );
+                    let settings = icons::button(ui, Icon::Settings, tr("settings"), None, true, false);
+                    if !compact {
+                        ui.add_space((ui.available_width() - 28.0 - ui.spacing().item_spacing.x).max(0.0));
+                    }
                     let toggle = if compact { tr("expand_sidebar") } else { tr("collapse_sidebar") };
                     let toggle_icon = if compact { Icon::SidebarOpen } else { Icon::SidebarClose };
                     if icons::button(ui, toggle_icon, toggle, None, true, false).clicked() {
@@ -1738,7 +2307,13 @@ impl Nfm {
     }
 
     fn file_command(&mut self, ctx: &egui::Context, command: Command) {
-        let busy = self.operation.is_some() || self.file_prompt.is_some() || self.color_dialog.is_some();
+        let busy = self.operation.is_some()
+            || self.archive_op.is_some()
+            || self.file_prompt.is_some()
+            || self.color_dialog.is_some()
+            || self.extract_dialog.is_some()
+            || self.compress_dialog.is_some()
+            || self.archive_password_dialog.is_some();
         if let Command::OpenFtpInWeb { path, directory } = command {
             let pane = self.tabs[self.active].active_pane();
             if !busy && let Some(remote) = &pane.remote {
@@ -1753,13 +2328,16 @@ impl Nfm {
             if !busy { remote.transfer_command(self.window.get(), ctx, command); }
             return;
         }
+        if tab.archive.is_some() {
+            return;
+        }
         let path = tab.browser.path().map(Path::to_path_buf);
         let sole_index = tab.single_selection();
         let selected = sole_index.and_then(|index| tab.browser.entries().get(index));
         match command {
             Command::Open => {
                 if let Some(index) = sole_index {
-                    tab.open_entry(index);
+                    tab.open_entry(index, ctx);
                 }
             }
             Command::NewTab => {
@@ -1769,6 +2347,8 @@ impl Nfm {
                         self.add_tab(Some(target));
                     } else if shortcuts::is_shortcut(&target) {
                         tab.open_shortcut(target, ShortcutMode::NewTab);
+                    } else if archive::is_archive(&target) {
+                        self.add_archive_tab(target, ctx);
                     }
                 }
             }
@@ -1779,6 +2359,8 @@ impl Nfm {
                         self.open_in_split(Some(target));
                     } else if shortcuts::is_shortcut(&target) {
                         tab.open_shortcut(target, ShortcutMode::OpenInSplit);
+                    } else if archive::is_archive(&target) {
+                        self.open_archive_in_split(target, ctx);
                     }
                 }
             }
@@ -1797,6 +2379,55 @@ impl Nfm {
                     self.add_tab(Some(target));
                 } else if shortcuts::is_shortcut(&target) {
                     tab.open_shortcut(target, ShortcutMode::NewTab);
+                } else if archive::is_archive(&target) {
+                    self.add_archive_tab(target, ctx);
+                }
+            }
+            Command::ExtractHere if !busy => {
+                if let Some(entry) = selected.filter(|e| !e.is_dir && archive::is_archive(&e.path)) {
+                    let archive_path = entry.path.clone();
+                    if let Some(dest) = archive_path.parent().map(Path::to_path_buf) {
+                        self.start_archive_op(archive::ArchiveJobKind::Extract {
+                            archive: archive_path,
+                            dest,
+                            selected: None,
+                            password: None,
+                        });
+                    }
+                }
+            }
+            Command::ExtractToSubfolder if !busy => {
+                if let Some(entry) = selected.filter(|e| !e.is_dir && archive::is_archive(&e.path)) {
+                    let archive_path = entry.path.clone();
+                    if let Some(parent) = archive_path.parent() {
+                        let stem = archive_path
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("Archive");
+                        self.start_archive_op(archive::ArchiveJobKind::Extract {
+                            archive: archive_path.clone(),
+                            dest: parent.join(stem),
+                            selected: None,
+                            password: None,
+                        });
+                    }
+                }
+            }
+            Command::ExtractToFolder if !busy => {
+                if let Some(entry) = selected.filter(|e| !e.is_dir && archive::is_archive(&e.path)) {
+                    self.extract_dialog = Some(archive::ExtractDialog::new(
+                        entry.path.clone(),
+                        None,
+                        true,
+                        None,
+                    ));
+                }
+            }
+            Command::CompressToZip if !busy => {
+                let paths = tab.selected_paths();
+                if let (Some(folder), false) = (path, paths.is_empty()) {
+                    self.compress_dialog = Some(archive::CompressDialog::new(folder, paths));
                 }
             }
             Command::Copy { cut } => {
@@ -1886,6 +2517,59 @@ impl Nfm {
         }
     }
 
+    // Arka plan arşiv çıkarma veya ZIP oluşturma görevini başlatır.
+    fn start_archive_op(&mut self, kind: archive::ArchiveJobKind) {
+        self.operation_notice = None;
+        self.archive_op = Some(archive::PendingArchiveOp::start(kind));
+    }
+
+    // Arka plan arşiv görevinin tamamlanmasını veya parola isteğini yoklar.
+    fn poll_archive_op(&mut self) {
+        let Some(poll) = self.archive_op.as_ref().map(archive::PendingArchiveOp::poll) else {
+            return;
+        };
+        match poll {
+            archive::PendingPoll::Running => {}
+            archive::PendingPoll::Done(done) => {
+                let op = self.archive_op.take().expect("archive_op mevcut");
+                let folder = match &done {
+                    archive::ArchiveOpDone::Extracted { dest, .. } => dest.clone(),
+                    archive::ArchiveOpDone::Compressed { output_zip, .. } => output_zip
+                        .parent()
+                        .map(Path::to_path_buf)
+                        .unwrap_or_else(|| PathBuf::from(".")),
+                };
+                let folders = vec![folder.clone()];
+                self.folder_previews.invalidate(&folder, false);
+                for tab in &mut self.tabs {
+                    tab.refresh_changed_all(&folders);
+                }
+                self.operation_notice = Some(trf("completed", &[("0", op.label)]));
+            }
+            archive::PendingPoll::NeedPassword {
+                archive,
+                dest,
+                selected,
+                invalid_previous,
+            } => {
+                self.archive_op = None;
+                self.archive_password_dialog = Some(archive::PasswordDialog::new(
+                    archive,
+                    dest,
+                    selected,
+                    invalid_previous,
+                ));
+            }
+            archive::PendingPoll::Error(error) => {
+                let op = self.archive_op.take().expect("archive_op mevcut");
+                self.operation_notice = Some(trf(
+                    "could_not_complete",
+                    &[("0", op.label), ("error", error)],
+                ));
+            }
+        }
+    }
+
     fn poll_operation(&mut self) {
         if let Some(result) = self.operation.as_ref().and_then(file_ops::Pending::poll)
             && let Some(operation) = self.operation.take()
@@ -1933,6 +2617,7 @@ impl Tab {
             id,
             remote: None,
             web: None,
+            archive: None,
             browser,
             address: AddressBar::default(),
             query: String::new(),
@@ -1966,6 +2651,7 @@ impl Tab {
         if self.picker { Icon::Grid }
         else if self.web.is_some() { Icon::Link }
         else if self.remote.is_some() { Icon::Server }
+        else if self.archive.is_some() { Icon::Archive }
         else { Icon::Folder }
     }
 
@@ -1975,6 +2661,7 @@ impl Tab {
         }
         if let Some(web) = &self.web { return web.title().into(); }
         if let Some(remote) = &self.remote { return remote.title(); }
+        if let Some(archive) = &self.archive { return archive.title(); }
         self.browser.path().or_else(|| self.browser.loading()).map(folder_name)
             .unwrap_or_else(|| tr("new_tab").into())
     }
@@ -1994,6 +2681,8 @@ impl Tab {
         if let Some(web) = &self.web { return web.tooltip().into(); }
         if let Some(remote) = &self.remote {
             remote.tooltip()
+        } else if let Some(archive) = &self.archive {
+            archive.tooltip()
         } else {
             self.browser
                 .path()
@@ -2097,10 +2786,16 @@ impl Tab {
         if let Some(remote) = &mut self.remote {
             remote.reset_scroll();
         }
+        if let Some(archive) = &mut self.archive {
+            archive.reset_scroll();
+        }
         if let Some(split) = &mut self.split {
             split.secondary.reset_scroll = true;
             if let Some(remote) = &mut split.secondary.remote {
                 remote.reset_scroll();
+            }
+            if let Some(archive) = &mut split.secondary.archive {
+                archive.reset_scroll();
             }
         }
     }
@@ -2122,11 +2817,13 @@ impl Tab {
     fn is_busy_all(&self) -> bool {
         let primary_busy = self.browser.loading().is_some()
             || self.shortcut.is_some()
-            || self.remote.as_ref().is_some_and(ftp::RemoteTab::is_busy);
+            || self.remote.as_ref().is_some_and(ftp::RemoteTab::is_busy)
+            || self.archive.as_ref().is_some_and(archive::ArchiveTab::is_busy);
         let secondary_busy = self.split.as_ref().is_some_and(|split| {
             split.secondary.browser.loading().is_some()
                 || split.secondary.shortcut.is_some()
                 || split.secondary.remote.as_ref().is_some_and(ftp::RemoteTab::is_busy)
+                || split.secondary.archive.as_ref().is_some_and(archive::ArchiveTab::is_busy)
         });
         primary_busy || secondary_busy
     }
@@ -2139,6 +2836,9 @@ impl Tab {
         if let Some(remote) = &mut self.remote {
             remote.cancel_address();
         }
+        if let Some(archive) = &mut self.archive {
+            archive.cancel_address();
+        }
         if let Some(split) = &mut self.split {
             split.secondary.cancel_inactive_all();
         }
@@ -2146,10 +2846,40 @@ impl Tab {
 
     fn has_prompt_all(&self) -> bool {
         self.remote.as_ref().is_some_and(ftp::RemoteTab::has_prompt)
+            || self.archive.as_ref().is_some_and(archive::ArchiveTab::has_prompt)
             || self
                 .split
                 .as_ref()
-                .is_some_and(|split| split.secondary.remote.as_ref().is_some_and(ftp::RemoteTab::has_prompt))
+                .is_some_and(|split| {
+                    split.secondary.remote.as_ref().is_some_and(ftp::RemoteTab::has_prompt)
+                        || split.secondary.archive.as_ref().is_some_and(archive::ArchiveTab::has_prompt)
+                })
+    }
+
+    fn show_archive_modals_all(&mut self, ctx: &egui::Context) {
+        if let Some(archive) = &mut self.archive {
+            archive.show_modals(ctx);
+        }
+        if let Some(split) = &mut self.split
+            && let Some(archive) = &mut split.secondary.archive
+        {
+            archive.show_modals(ctx);
+        }
+    }
+
+    fn take_archive_extract_all(&mut self) -> Option<archive::ArchiveExtractRequest> {
+        self.archive
+            .as_mut()
+            .and_then(archive::ArchiveTab::take_extract_request)
+            .or_else(|| {
+                self.split.as_mut().and_then(|split| {
+                    split
+                        .secondary
+                        .archive
+                        .as_mut()
+                        .and_then(archive::ArchiveTab::take_extract_request)
+                })
+            })
     }
 
     fn take_bookmark_toggle_all(&mut self) -> Option<(String, String)> {
@@ -2180,6 +2910,16 @@ impl Tab {
 
     fn poll_one(&mut self, actions: &mut Vec<PendingShortcutAction>) {
         if let Some(remote) = &mut self.remote { remote.poll(); return; }
+        if let Some(archive) = &mut self.archive {
+            archive.poll(|extracted| {
+                let _ = open_file(extracted);
+            });
+            if let Some(parent) = archive.take_exit() {
+                self.archive = None;
+                self.visit(parent);
+            }
+            return;
+        }
         if self.browser.poll() {
             if let Some(path) = self.browser.path() {
                 self.address.set_path(path);
@@ -2317,7 +3057,7 @@ impl Tab {
     }
 
     fn file_shortcut(&self, ctx: &egui::Context, paste: bool) -> Option<Command> {
-        if self.web.is_some() { return None; }
+        if self.web.is_some() || self.archive.is_some() { return None; }
         if let Some(remote) = &self.remote { return remote.transfer_shortcut(ctx, self.id, paste); }
         if self.rename.is_some()
             || self.address.is_editing()
@@ -2352,12 +3092,25 @@ impl Tab {
 
     fn visit(&mut self, path: PathBuf) {
         self.web = None;
+        self.archive = None;
         self.picker = false;
         self.cancel_rename();
         self.address.cancel();
         self.shortcut = None;
         self.message = None;
         self.browser.visit(path);
+    }
+
+    // Seçilen arşivi mevcut bölmede klasör gibi açar.
+    fn open_archive(&mut self, path: PathBuf, ctx: &egui::Context) {
+        self.web = None;
+        self.remote = None;
+        self.picker = false;
+        self.cancel_rename();
+        self.address.cancel();
+        self.shortcut = None;
+        self.message = None;
+        self.archive = Some(archive::ArchiveTab::new(path, ctx));
     }
 
     fn open_shortcut(&mut self, path: PathBuf, mode: ShortcutMode) {
@@ -2370,7 +3123,7 @@ impl Tab {
         }
     }
 
-    fn open_entry(&mut self, index: usize) {
+    fn open_entry(&mut self, index: usize, ctx: &egui::Context) {
         let Some(entry) = self.browser.entries().get(index) else {
             return;
         };
@@ -2383,6 +3136,8 @@ impl Tab {
             self.visit(path);
         } else if shortcuts::is_shortcut(&path) {
             self.open_shortcut(path, ShortcutMode::CurrentPane);
+        } else if archive::is_archive(&path) {
+            self.open_archive(path, ctx);
         } else {
             self.launch_file(&path);
         }
@@ -2418,6 +3173,10 @@ impl Tab {
             return remote
                 .toolbar(ui, self.id, busy)
                 .map(|(server, path)| BookmarkTarget::Remote { server, path });
+        }
+        if let Some(archive) = &mut self.archive {
+            archive.toolbar(ui, self.id, busy);
+            return None;
         }
         ui.add_space(web::TOOLBAR_PADDING);
         let mut bookmark = None;
@@ -2503,6 +3262,10 @@ impl Tab {
         }
         if let Some(remote) = &mut self.remote {
             return remote.files(ui, self.id, view, display, busy, file_drag);
+        }
+        if let Some(archive) = &mut self.archive {
+            archive.files(ui, self.id, view, display, visuals, busy);
+            return None;
         }
         let mut command = None;
         let previous_display = display.clone();
@@ -2593,7 +3356,7 @@ impl Tab {
                                 ui, entry, name, visuals, self.selected.contains(&index),
                             );
                             let drop_dir = entry.is_dir.then(|| (entry.path.clone(), entry.name.clone()));
-                            let middle_target = (entry.is_dir || shortcuts::is_shortcut(&entry.path))
+                            let middle_target = (entry.is_dir || shortcuts::is_shortcut(&entry.path) || archive::is_archive(&entry.path))
                                 .then(|| entry.path.clone());
                             if editing && let Some(rename) = &mut self.rename {
                                 let rect = layout.rename_rect(response.rect);
@@ -2624,16 +3387,7 @@ impl Tab {
                                     }
                                     let paths = self.selected_paths();
                                     if !paths.is_empty() {
-                                        *file_drag = Some(FileDrag {
-                                            paths,
-                                            button,
-                                            source_pane: self.id,
-                                            cross_pane: false,
-                                            target: None,
-                                            target_label: None,
-                                            ftp_source: None,
-                                            ftp_target: None,
-                                        });
+                                        *file_drag = Some(FileDrag::from_local(paths, self.id, button));
                                         ui.ctx().request_repaint();
                                     }
                                 }
@@ -2776,6 +3530,7 @@ impl Tab {
         let selected_entry = self.single_selection().and_then(|index| self.browser.entries().get(index));
         let selected_folder = selected_entry.is_some_and(|entry| entry.is_dir);
         let selected_shortcut = selected_entry.is_some_and(|entry| !entry.is_dir && shortcuts::is_shortcut(&entry.path));
+        let selected_archive = selected_entry.is_some_and(|entry| !entry.is_dir && archive::is_archive(&entry.path));
         if file_drag.is_none() {
             self.context_popup.show(&menu_response, |ui, submenus| {
                 file_menu::context(
@@ -2785,6 +3540,7 @@ impl Tab {
                     self.selected.len(),
                     selected_folder,
                     selected_shortcut,
+                    selected_archive,
                     self.browser.path().is_some(),
                     self.browser.sort,
                     busy,
@@ -2801,11 +3557,13 @@ impl Tab {
 
     fn status(
         &mut self, ui: &mut Ui, settings_error: &mut Option<String>,
-        operation: Option<&file_ops::Pending>, operation_notice: &mut Option<String>,
+        operation: Option<&file_ops::Pending>,
+        archive_op: Option<&archive::PendingArchiveOp>,
+        operation_notice: &mut Option<String>,
     ) {
         if let Some(error) = settings_error.as_ref() {
             let dismiss = ui.horizontal(|ui| {
-                let dismiss = ui.small_button(tr("close")).clicked();
+                let dismiss = icons::button(ui, Icon::Close, tr("close"), None, true, false).clicked();
                 ui.add(egui::Label::new(RichText::new(error).color(ui.visuals().error_fg_color))
                     .truncate()).on_hover_text(error);
                 dismiss
@@ -2815,21 +3573,42 @@ impl Tab {
             }
             return;
         }
+        if let Some(archive_op) = archive_op {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(trf("in_progress", &[("0", archive_op.label.clone())]));
+            });
+            return;
+        }
         if self.picker {
             ui.label(RichText::new(tr("waiting_for_pane_content")).color(theme::muted(ui)));
             return;
         }
         if let Some(web) = &self.web {
-            ui.add(egui::Label::new(web.tooltip()).truncate());
+            ui.horizontal(|ui| {
+                ui.add(egui::Label::new(web.tooltip()).truncate());
+                if let Some(notice) = operation_notice.as_ref() {
+                    ui.add_space(10.0);
+                    if icons::button(ui, Icon::Close, tr("close"), None, true, false).clicked() {
+                        *operation_notice = None;
+                    } else {
+                        ui.add(egui::Label::new(notice.as_str()).truncate()).on_hover_text(notice);
+                    }
+                }
+            });
             return;
         }
         if let Some(remote) = &mut self.remote {
             remote.status(ui);
             return;
         }
+        if let Some(archive) = &mut self.archive {
+            archive.status(ui);
+            return;
+        }
         if let Some(error) = self.browser.error.as_ref().or(self.message.as_ref()) {
             let dismiss = ui.horizontal(|ui| {
-                let dismiss = ui.small_button(tr("close")).clicked();
+                let dismiss = icons::button(ui, Icon::Close, tr("close"), None, true, false).clicked();
                 ui.add(egui::Label::new(RichText::new(error).color(ui.visuals().error_fg_color))
                     .truncate()).on_hover_text(error);
                 dismiss
@@ -2868,7 +3647,7 @@ impl Tab {
                 ui.colored_label(theme::muted(ui), status);
                 if let Some(notice) = operation_notice.as_ref() {
                     ui.add_space(8.0);
-                    if ui.small_button("×").clicked() {
+                    if icons::button(ui, Icon::Close, tr("close"), None, true, false).clicked() {
                         *operation_notice = None;
                     } else {
                         ui.add(egui::Label::new(notice.as_str()).truncate()).on_hover_text(notice);
@@ -3136,20 +3915,230 @@ fn paint_tab_action(ui: &Ui, face: Rect, response: &Response, icon: Icon, color:
     icons::paint(&painter, face.center(), icon, size, color.lerp_to_gamma(ink, hover));
 }
 
+// Geçici web bırakma klasöründeki eski oturumlardan kalan klasörleri temizler.
+fn cleanup_stale_web_drop_dirs(max_age: Duration) {
+    let root = env::temp_dir().join("nfm-web-drop");
+    let Ok(entries) = fs::read_dir(root) else { return };
+    let now = std::time::SystemTime::now();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let stale = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|modified| now.duration_since(modified).ok())
+            .is_some_and(|age| age >= max_age);
+        if stale {
+            let _ = fs::remove_dir_all(path);
+        }
+    }
+}
+
+// Sürükleme sırasında WebView2 alt penceresinin üzerinde de doğru fare durumu ve konumunu okur.
+fn live_drag_pointer(
+    ctx: &egui::Context,
+    hwnd: isize,
+    button: FileDragButton,
+) -> (bool, Option<egui::Pos2>) {
+    let egui_held = ctx.input(|input| match button {
+        FileDragButton::Primary => input.pointer.primary_down(),
+        FileDragButton::Secondary => input.pointer.secondary_down(),
+    });
+    let egui_pos = ctx.input(|input| input.pointer.interact_pos().or_else(|| input.pointer.hover_pos()));
+    if hwnd == 0 {
+        return (egui_held, egui_pos);
+    }
+    let swapped = unsafe { GetSystemMetrics(SM_SWAPBUTTON) != 0 };
+    let vk = match (button, swapped) {
+        (FileDragButton::Primary, false) | (FileDragButton::Secondary, true) => VK_LBUTTON,
+        (FileDragButton::Primary, true) | (FileDragButton::Secondary, false) => VK_RBUTTON,
+    };
+    let os_held = (unsafe { GetAsyncKeyState(i32::from(vk)) } as u16 & 0x8000) != 0;
+    let mut pt = POINT { x: 0, y: 0 };
+    let os_pos = if unsafe { GetCursorPos(&mut pt) != 0 && ScreenToClient(hwnd as _, &mut pt) != 0 } {
+        let scale = ctx.pixels_per_point().max(0.1);
+        Some(pos2(pt.x as f32 / scale, pt.y as f32 / scale))
+    } else {
+        None
+    };
+    (egui_held && os_held, os_pos.or(egui_pos))
+}
+
+impl Tab {
+    // Bu sekmenin birincil veya ikincil bölmesinde WebView2 sekmesi bulunup bulunmadığını döndürür.
+    fn has_web_pane(&self) -> bool {
+        self.web.is_some()
+            || self
+                .split
+                .as_ref()
+                .is_some_and(|split| split.secondary.web.is_some())
+    }
+}
+
 impl Nfm {
+    // Bölme kimliğine göre açık WebView2 sekmesini bulur.
+    fn find_web_pane_mut(&mut self, pane_id: u64) -> Option<&mut web::Tab> {
+        for tab in &mut self.tabs {
+            if tab.id == pane_id {
+                return tab.web.as_mut();
+            }
+            if let Some(split) = &mut tab.split
+                && split.secondary.id == pane_id
+            {
+                return split.secondary.web.as_mut();
+            }
+        }
+        None
+    }
+
+    // Aktif web bırakma durumu veya FTP indirme göstergesini alt durum çubuğunda çizer.
+    fn show_web_drop_status(&mut self, ui: &mut Ui) -> bool {
+        if let Some(drag) = &self.file_drag
+            && let Some(target) = &drag.web_target
+        {
+            let summary = drag.web_summary();
+            let text = if drag.is_local() {
+                trf("web_drop_hint", &[("0", summary), ("1", target.title.clone())])
+            } else {
+                trf("web_drop_ftp_hint", &[("0", summary), ("1", target.title.clone())])
+            };
+            ui.horizontal(|ui| {
+                ui.colored_label(ui.visuals().selection.stroke.color, text);
+            });
+            return true;
+        }
+        if let Some(pending) = &self.web_drop {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(trf("web_drop_downloading", &[("0", pending.title.clone())]));
+            });
+            return true;
+        }
+        false
+    }
+
+    // Yerel sürüklemede imleç WebView2 üzerinden ayrıldığında sayfadaki sürükleme durumunu iptal eder.
+    fn cancel_active_web_drag(&mut self, active: Option<ActiveWebDrag>) {
+        let Some(active) = active else { return };
+        if let Some(web) = self.find_web_pane_mut(active.pane_id) {
+            let _ = web.dispatch_drag_event(web::DragEventKind::Cancel, active.css_x, active.css_y, &[]);
+        }
+    }
+
+    // Bırakma onayından sonra sayfadaki hedefe CDP over+drop gönderir ve kullanıcıyı bilgilendirir.
+    fn finish_web_drop_now(
+        &mut self,
+        pane_id: u64,
+        title: &str,
+        css_x: f32,
+        css_y: f32,
+        summary: &str,
+        skipped_dirs: bool,
+        paths: &[PathBuf],
+    ) {
+        let Some(web) = self.find_web_pane_mut(pane_id) else {
+            self.operation_notice = Some(tr("web_drop_target_closed").into());
+            return;
+        };
+        if !web.is_ready() {
+            self.operation_notice = Some(tr("web_drop_failed").into());
+            return;
+        }
+        let _ = web.focus_content();
+        let over_ok = web.dispatch_drag_event(web::DragEventKind::Over, css_x, css_y, paths);
+        let drop_ok = web.dispatch_drag_event(web::DragEventKind::Drop, css_x, css_y, paths);
+        if over_ok && drop_ok {
+            let key = if skipped_dirs { "web_drop_sent_skipped_dirs" } else { "web_drop_sent" };
+            self.operation_notice = Some(trf(key, &[("0", summary.to_owned()), ("1", title.to_owned())]));
+        } else {
+            self.operation_notice = Some(tr("web_drop_failed").into());
+        }
+    }
+
     fn handle_file_drag(&mut self, ctx: &egui::Context) {
-        let Some(drag) = &self.file_drag else { return };
-        let held = ctx.input(|input| match drag.button {
-            FileDragButton::Primary => input.pointer.primary_down(),
-            FileDragButton::Secondary => input.pointer.secondary_down(),
-        });
-        let pointer = ctx.input(|input| input.pointer.interact_pos().or_else(|| input.pointer.hover_pos()));
+        if self.file_drag.is_some()
+            && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, Key::Escape))
+        {
+            if let Some(drag) = self.file_drag.take() {
+                self.cancel_active_web_drag(drag.active_web_drag);
+            }
+            self.web_tab_hover = None;
+            ctx.request_repaint();
+            return;
+        }
+        let Some(button) = self.file_drag.as_ref().map(|drag| drag.button) else { return };
+        let (held, pointer) = live_drag_pointer(ctx, self.window.get(), button);
         let (ctrl, shift) = ctx.input(|input| (input.modifiers.ctrl, input.modifiers.shift));
         if held {
             ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
-            if let Some(pos) = pointer {
-                let summary = drag.summary();
+            // Yerel dosya WebView2 bölmesi üzerindeyken canlı CDP dragEnter / dragOver olaylarını senkronize eder.
+            let mut cancel_old = None;
+            if let Some(drag) = self.file_drag.as_mut()
+                && drag.is_local()
+                && drag.button == FileDragButton::Primary
+            {
+                let web_target = drag.web_target.clone();
+                if let Some(target) = web_target
+                    && !drag.local_files.is_empty()
+                {
+                    let now = Instant::now();
+                    let need_enter = drag
+                        .active_web_drag
+                        .as_ref()
+                        .is_none_or(|active| active.pane_id != target.pane_id);
+                    if need_enter {
+                        cancel_old = drag.active_web_drag.take();
+                    } else if let Some(active) = drag.active_web_drag.as_mut() {
+                        let moved = (target.css_x - active.css_x).hypot(target.css_y - active.css_y);
+                        if moved >= 4.0 || now.duration_since(active.last_over) >= Duration::from_millis(40) {
+                            let files = drag.local_files.clone();
+                            active.css_x = target.css_x;
+                            active.css_y = target.css_y;
+                            active.last_over = now;
+                            if let Some(web) = self.find_web_pane_mut(target.pane_id) {
+                                let _ = web.dispatch_drag_event(web::DragEventKind::Over, target.css_x, target.css_y, &files);
+                            }
+                        }
+                    }
+                    if need_enter {
+                        if let Some(old) = cancel_old.take() {
+                            self.cancel_active_web_drag(Some(old));
+                        }
+                        if let Some(drag) = self.file_drag.as_mut() {
+                            let files = drag.local_files.clone();
+                            drag.active_web_drag = Some(ActiveWebDrag {
+                                pane_id: target.pane_id,
+                                css_x: target.css_x,
+                                css_y: target.css_y,
+                                entered_at: now,
+                                last_over: now,
+                            });
+                            if let Some(web) = self.find_web_pane_mut(target.pane_id) {
+                                let _ = web.dispatch_drag_event(web::DragEventKind::Enter, target.css_x, target.css_y, &files);
+                                let _ = web.dispatch_drag_event(web::DragEventKind::Over, target.css_x, target.css_y, &files);
+                            }
+                        }
+                    }
+                } else if let Some(old) = drag.active_web_drag.take() {
+                    self.cancel_active_web_drag(Some(old));
+                }
+            }
+            if let Some(drag) = &self.file_drag
+                && let Some(pos) = pointer
+            {
+                let summary = if drag.web_target.is_some() { drag.web_summary() } else { drag.summary() };
                 let action = match (&drag.target, &drag.target_label, drag.button) {
+                    _ if drag.web_target.is_some() && drag.button == FileDragButton::Primary => {
+                        let title = drag.web_target.as_ref().map(|target| target.title.as_str()).unwrap_or("");
+                        if drag.is_local() {
+                            Some(format!("→ {title}"))
+                        } else {
+                            Some(trf("copy_3", &[("label", title.to_owned())]))
+                        }
+                    }
                     (_, Some(label), FileDragButton::Primary) if drag.crosses_ftp() => Some(trf("copy_3", &[("label", format!("{}", label))])),
                     (Some(folder), Some(label), FileDragButton::Primary) => {
                         let cut = resolve_primary_drag_cut(&drag.paths, folder, ctrl, shift, drag.cross_pane);
@@ -3181,17 +4170,232 @@ impl Nfm {
             }
             return;
         }
-        let drag = self.file_drag.take().unwrap();
-        if drag.target.is_some() || drag.ftp_target.is_some() {
-            match drag.button {
-                FileDragButton::Primary => self.commit_drop(drag, ctx, ctrl, shift),
-                FileDragButton::Secondary => {
-                    let pos = pointer.unwrap_or_else(|| ctx.screen_rect().center());
-                    self.drop_menu = Some(DropMenu { pos, drag, rect: Rect::NOTHING });
+        let mut drag = self.file_drag.take().unwrap();
+        self.web_tab_hover = None;
+        if let Some(web_target) = drag.web_target.take()
+            && drag.button == FileDragButton::Primary
+        {
+            self.commit_web_drop(drag, web_target, ctx);
+        } else {
+            let active = drag.active_web_drag.take();
+            self.cancel_active_web_drag(active);
+            if drag.target.is_some() || drag.ftp_target.is_some() {
+                match drag.button {
+                    FileDragButton::Primary => self.commit_drop(drag, ctx, ctrl, shift),
+                    FileDragButton::Secondary => {
+                        let pos = pointer.unwrap_or_else(|| ctx.screen_rect().center());
+                        self.drop_menu = Some(DropMenu { pos, drag, rect: Rect::NOTHING });
+                    }
                 }
             }
         }
         ctx.request_repaint();
+    }
+
+    // Yerel veya FTP sürüklemesini hedef WebView2 sayfasına bırakma işlemine dönüştürür.
+    fn commit_web_drop(&mut self, mut drag: FileDrag, target: WebDropTarget, ctx: &egui::Context) {
+        self.operation_notice = None;
+        let active_web = drag.active_web_drag.take();
+        if drag.is_local() {
+            if drag.local_files.is_empty() {
+                self.cancel_active_web_drag(active_web);
+                self.operation_notice = Some(tr("web_drop_files_only").into());
+                return;
+            }
+            let summary = drag.web_summary();
+            let files = drag.local_files;
+            let now = Instant::now();
+            let enter_elapsed = active_web
+                .as_ref()
+                .filter(|active| active.pane_id == target.pane_id)
+                .map(|active| now.duration_since(active.entered_at));
+            if let Some(elapsed) = enter_elapsed
+                && elapsed >= Duration::from_millis(80)
+            {
+                self.finish_web_drop_now(
+                    target.pane_id,
+                    &target.title,
+                    target.css_x,
+                    target.css_y,
+                    &summary,
+                    target.skipped_dirs,
+                    &files,
+                );
+                return;
+            }
+            let Some(web) = self.find_web_pane_mut(target.pane_id) else {
+                self.operation_notice = Some(tr("web_drop_target_closed").into());
+                return;
+            };
+            if !web.is_ready() {
+                self.operation_notice = Some(tr("web_drop_failed").into());
+                return;
+            }
+            let _ = web.focus_content();
+            if enter_elapsed.is_none() {
+                let _ = web.dispatch_drag_event(web::DragEventKind::Enter, target.css_x, target.css_y, &files);
+                let _ = web.dispatch_drag_event(web::DragEventKind::Over, target.css_x, target.css_y, &files);
+            }
+            let wait = enter_elapsed
+                .map(|elapsed| Duration::from_millis(80).saturating_sub(elapsed))
+                .unwrap_or_else(|| Duration::from_millis(80));
+            self.scheduled_web_drop = Some(ScheduledWebDrop {
+                pane_id: target.pane_id,
+                title: target.title,
+                css_x: target.css_x,
+                css_y: target.css_y,
+                summary,
+                skipped_dirs: target.skipped_dirs,
+                paths: files,
+                fire_at: now + wait,
+            });
+            ctx.request_repaint_after(wait);
+            return;
+        }
+
+        let Some(source) = drag.ftp_source else { return };
+        let (files, skipped_dirs) = filter_ftp_items_for_web(&source);
+        if files.is_empty() {
+            self.operation_notice = Some(tr("web_drop_files_only").into());
+            return;
+        }
+        let Some(profile) = self
+            .ftp_servers
+            .iter()
+            .find(|profile| {
+                profile.name == source.server
+                    && profile.user == source.user
+                    && profile.endpoint() == source.endpoint
+            })
+            .cloned()
+        else {
+            self.operation_notice = Some(tr("the_ftp_server_for_the_copied_item_is_missing_or_has_changed").into());
+            return;
+        };
+        let summary = summarize_web_drop_names(files.iter().map(|item| item.name.as_str()), files.len());
+        let filtered_source = file_ops::RemoteCopy {
+            server: source.server,
+            endpoint: source.endpoint,
+            user: source.user,
+            items: files.clone(),
+        };
+        self.web_drop_seq += 1;
+        let temp_dir = env::temp_dir()
+            .join("nfm-web-drop")
+            .join(format!("{}-{}", std::process::id(), self.web_drop_seq));
+        if let Err(error) = fs::create_dir_all(&temp_dir) {
+            self.operation_notice = Some(trf("could_not_copy", &[("error", format!("{error}"))]));
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        let thread_dir = temp_dir.clone();
+        let names: Vec<String> = files.into_iter().map(|item| item.name).collect();
+        let repaint_ctx = ctx.clone();
+        thread::spawn(move || {
+            let result = ftp::copy_to_local(profile, &filtered_source, thread_dir.clone()).map(|()| {
+                names
+                    .into_iter()
+                    .map(|name| thread_dir.join(name))
+                    .filter(|path| path.is_file())
+                    .collect::<Vec<_>>()
+            });
+            if result.is_err() {
+                let _ = fs::remove_dir_all(&thread_dir);
+            }
+            let _ = tx.send(result);
+            repaint_ctx.request_repaint();
+        });
+        self.web_drop = Some(PendingWebDrop {
+            pane_id: target.pane_id,
+            title: target.title,
+            css_x: target.css_x,
+            css_y: target.css_y,
+            summary,
+            skipped_dirs,
+            temp_dir,
+            rx,
+        });
+        ctx.request_repaint();
+    }
+
+    // Bekleyen FTP web indirme görevini ve zamanlanmış CDP bırakmasını yoklar.
+    fn poll_web_drop(&mut self, ctx: &egui::Context) {
+        if let Some(pending) = self.web_drop.as_ref() {
+            match pending.rx.try_recv() {
+                Ok(result) => {
+                    let pending = self.web_drop.take().expect("web_drop mevcut");
+                    match result {
+                        Ok(paths) if paths.is_empty() => {
+                            let _ = fs::remove_dir_all(&pending.temp_dir);
+                            self.operation_notice = Some(tr("web_drop_failed").into());
+                        }
+                        Ok(paths) => {
+                            let Some(web) = self.find_web_pane_mut(pending.pane_id) else {
+                                let _ = fs::remove_dir_all(&pending.temp_dir);
+                                self.operation_notice = Some(tr("web_drop_target_closed").into());
+                                return;
+                            };
+                            if !web.is_ready() {
+                                let _ = fs::remove_dir_all(&pending.temp_dir);
+                                self.operation_notice = Some(tr("web_drop_failed").into());
+                                return;
+                            }
+                            let _ = web.focus_content();
+                            let _ = web.dispatch_drag_event(
+                                web::DragEventKind::Enter,
+                                pending.css_x,
+                                pending.css_y,
+                                &paths,
+                            );
+                            let _ = web.dispatch_drag_event(
+                                web::DragEventKind::Over,
+                                pending.css_x,
+                                pending.css_y,
+                                &paths,
+                            );
+                            let wait = Duration::from_millis(80);
+                            self.scheduled_web_drop = Some(ScheduledWebDrop {
+                                pane_id: pending.pane_id,
+                                title: pending.title,
+                                css_x: pending.css_x,
+                                css_y: pending.css_y,
+                                summary: pending.summary,
+                                skipped_dirs: pending.skipped_dirs,
+                                paths,
+                                fire_at: Instant::now() + wait,
+                            });
+                            ctx.request_repaint_after(wait);
+                        }
+                        Err(error) => {
+                            let _ = fs::remove_dir_all(&pending.temp_dir);
+                            self.operation_notice =
+                                Some(trf("could_not_copy", &[("error", format!("{error}"))]));
+                        }
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    let pending = self.web_drop.take().expect("web_drop mevcut");
+                    let _ = fs::remove_dir_all(&pending.temp_dir);
+                    self.operation_notice = Some(tr("web_drop_failed").into());
+                }
+            }
+        }
+        if let Some(scheduled) = self.scheduled_web_drop.as_ref()
+            && Instant::now() >= scheduled.fire_at
+        {
+            let scheduled = self.scheduled_web_drop.take().expect("scheduled_web_drop mevcut");
+            self.finish_web_drop_now(
+                scheduled.pane_id,
+                &scheduled.title,
+                scheduled.css_x,
+                scheduled.css_y,
+                &scheduled.summary,
+                scheduled.skipped_dirs,
+                &scheduled.paths,
+            );
+            ctx.request_repaint();
+        }
     }
 
     fn commit_drop(&mut self, drag: FileDrag, ctx: &egui::Context, ctrl: bool, shift: bool) {
@@ -3350,10 +4554,47 @@ impl Nfm {
         }
     }
 
+    // Sürüklenen dosya WebView2 bölmesi üzerindeyse bırakma hedefini kaydeder ve bölme çerçevesini vurgular.
+    fn maybe_set_web_drop_target(
+        file_drag: Option<&mut FileDrag>,
+        pane: &Tab,
+        pane_rect: Rect,
+        pointer: Option<egui::Pos2>,
+        ui: &Ui,
+    ) {
+        let Some(drag) = file_drag else { return };
+        if drag.button != FileDragButton::Primary
+            || drag.target.is_some()
+            || drag.ftp_target.is_some()
+            || drag.web_target.is_some()
+        {
+            return;
+        }
+        let Some(web) = pane.web.as_ref().filter(|web| web.is_ready()) else { return };
+        let Some(web_rect) = web.content_rect() else { return };
+        let Some(point) = pointer.filter(|point| web_rect.contains(*point)) else { return };
+        let (css_x, css_y) = web::rect_to_css_pos(web_rect, point);
+        let title = pane.title();
+        drag.web_target = Some(WebDropTarget {
+            pane_id: pane.id,
+            title: title.clone(),
+            css_x,
+            css_y,
+            skipped_dirs: drag.web_has_skipped_dirs(),
+        });
+        drag.target_label = Some(title);
+        paint_drop_highlight(ui.painter(), pane_rect.shrink(1.0), 10, ui);
+    }
+
     fn show_split_panes(&mut self, ui: &mut Ui, busy: bool, modal_open: bool) -> Option<Command> {
+        let drag_pointer_pos = self
+            .file_drag
+            .as_ref()
+            .and_then(|drag| live_drag_pointer(ui.ctx(), self.window.get(), drag.button).1);
         let Some(mut split) = self.tabs[self.active].split.take() else {
             let id = self.tabs[self.active].id;
             let tab = &mut self.tabs[self.active];
+            let pane_rect = ui.available_rect_before_wrap();
             let mut pane_view = tab.effective_view(self.view);
             let before_view = pane_view;
             let mut pane_display = self.display.clone();
@@ -3381,6 +4622,7 @@ impl Nfm {
             }
             self.display.detail_columns = pane_display.detail_columns;
             self.display.detail_widths = pane_display.detail_widths;
+            Self::maybe_set_web_drop_target(self.file_drag.as_mut(), tab, pane_rect, drag_pointer_pos, ui);
             return cmd;
         };
 
@@ -3548,7 +4790,11 @@ impl Nfm {
             }
             if header.toggle_picker {
                 split.active = pane_kind;
-                if pane.browser.path().is_some() || pane.remote.is_some() || pane.web.is_some() {
+                if pane.browser.path().is_some()
+                    || pane.remote.is_some()
+                    || pane.web.is_some()
+                    || pane.archive.is_some()
+                {
                     pane.picker = !pane.picker;
                 } else {
                     pane.picker = true;
@@ -3603,6 +4849,8 @@ impl Nfm {
                     && drag.target.is_none()
                     && pane.id != drag.source_pane
                     && pane.remote.is_none()
+                    && pane.archive.is_none()
+                    && pane.web.is_none()
                     && pointer_pos.is_some_and(|point| pane_rect.contains(point))
                     && let Some(folder) = pane.browser.path()
                     && drag.can_drop_local(folder, ctrl_mod, shift_mod, true)
@@ -3612,6 +4860,7 @@ impl Nfm {
                     drag.target_label = Some(pane.title());
                     paint_drop_highlight(ui.painter(), pane_rect.shrink(2.0), 10, ui);
                 }
+                Self::maybe_set_web_drop_target(self.file_drag.as_mut(), pane, pane_rect, drag_pointer_pos, ui);
             }
         }
 
@@ -3710,7 +4959,7 @@ fn pane_header(ui: &mut Ui, pane: &mut Tab, previews: &mut FolderPreviews, activ
     }
 
     let inner = row.shrink2(vec2(8.0, 4.0));
-    let show_nav = !pane.picker && pane.remote.is_none() && pane.web.is_none();
+    let show_nav = !pane.picker && pane.remote.is_none() && pane.web.is_none() && pane.archive.is_none();
     let nav_width: f32 = if show_nav { 4.0 * 28.0 + 3.0 * 3.0 + 10.0 } else { 6.0 };
     let right_count = if pane.picker { 2.0 } else { 3.0 };
     let right_width = right_count * 28.0 + (right_count - 1.0) * 3.0 + 6.0;
@@ -3954,7 +5203,21 @@ fn swap_tab_contents(left: &mut Tab, right: &mut Tab) {
 
 impl eframe::App for Nfm {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        if ctx.input(|input| input.viewport().close_requested()) { ftp::conflicts::close_all(ctx); }
+        let close_requested = ctx.input(|input| input.viewport().close_requested());
+        if close_requested && !self.allow_close {
+            if self.tabs.len() > 1 {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.close_confirm = true;
+                self.remember_session_on_close = true;
+            } else {
+                self.remember_session_on_close = true;
+                self.save_session();
+                self.allow_close = true;
+                ftp::conflicts::close_all(ctx);
+            }
+        } else if close_requested && self.allow_close {
+            ftp::conflicts::close_all(ctx);
+        }
         let native_scale = ctx.input(|input| input.viewport().native_pixels_per_point.unwrap_or(1.0));
         let previous_display = self.display.clone();
         self.window_corners.update(self.window.get(), native_scale, !previous_display.light_theme);
@@ -3965,12 +5228,18 @@ impl eframe::App for Nfm {
             || self.color_dialog.is_some()
             || self.ftp_editor.is_some()
             || self.drop_menu.is_some()
-            || remote_prompt || ftp::conflicts::is_open(ctx);
+            || self.extract_dialog.is_some()
+            || self.compress_dialog.is_some()
+            || self.archive_password_dialog.is_some()
+            || self.close_confirm
+            || self.restore_session_prompt.is_some()
+            || remote_prompt || ftp::conflicts::is_open(ctx) || web::device_manager_open(ctx);
         if let Some(drag) = &mut self.file_drag {
             drag.cross_pane = false;
             drag.target = None;
             drag.ftp_target = None;
             drag.target_label = None;
+            drag.web_target = None;
         }
         let terminal_focused = !modal_open && self.terminal.handle_input(ctx);
         if !terminal_focused && !modal_open {
@@ -3978,6 +5247,9 @@ impl eframe::App for Nfm {
             self.handle_zoom_wheel(ctx);
         }
         self.poll_operation();
+        self.poll_archive_op();
+        self.poll_web_drop(ctx);
+        self.details_pane.poll(ctx);
         self.updates.poll(ctx);
         self.folder_previews.begin_frame();
         self.image_previews.begin_frame(ctx);
@@ -4009,14 +5281,16 @@ impl eframe::App for Nfm {
             panel_surface(surfaces.footer, egui::Margin::symmetric(16, 8), 10)
         ).show(ctx, |ui| {
             ui.set_min_height(ui.spacing().interact_size.y);
-            self.tabs[self.active].active_pane_mut().status(ui, &mut self.settings_error,
-                self.operation.as_ref(), &mut self.operation_notice);
+            if !self.show_web_drop_status(ui) {
+                self.tabs[self.active].active_pane_mut().status(ui, &mut self.settings_error,
+                    self.operation.as_ref(), self.archive_op.as_ref(), &mut self.operation_notice);
+            }
             self.updates.notice(ui, &mut self.display.dismissed_update);
         });
         egui::TopBottomPanel::top("tabs-strip").show_separator_line(false).frame(
             panel_surface(surfaces.tabs, egui::Margin::symmetric(14, 5), 12)
         ).show(ctx, |ui| self.tab_bar(ui));
-        let busy = self.operation.is_some() || modal_open;
+        let busy = self.operation.is_some() || self.archive_op.is_some() || modal_open;
         let bookmark = egui::TopBottomPanel::top("toolbar").show_separator_line(false).frame(
             panel_surface(surfaces.toolbar, egui::Margin::symmetric(14, 4), 13)
         ).show(ctx, |ui| toolbar_area(ui, |ui| {
@@ -4031,6 +5305,7 @@ impl eframe::App for Nfm {
         })).inner;
         if let Some(drag) = &mut self.file_drag
             && self.tabs[self.active].active_pane().remote.is_none()
+            && self.tabs[self.active].active_pane().archive.is_none()
             && let Some(pointer) = ctx.input(|input| input.pointer.interact_pos().or_else(|| input.pointer.hover_pos()))
             && let Some((folder, rect)) = self.tabs[self.active].active_pane().address.hovered_drop_target(pointer)
             && drag.can_drop_local(
@@ -4082,6 +5357,91 @@ impl eframe::App for Nfm {
                     .show_separator_line(false).frame(frame).show(ctx, |ui| self.terminal.show(ui)),
             };
         }
+        if self.display.details_pane {
+            let (selected_count, selected_total_size, current_folder, target) = {
+                let pane = self.tabs[self.active].active_pane();
+                if pane.picker || pane.remote.is_some() || pane.web.is_some() || pane.archive.is_some() {
+                    (0usize, None, None, None)
+                } else {
+                    let count = pane.selected.len();
+                    let total_size = (count > 1).then(|| {
+                        let mut sum = 0_u64;
+                        let mut any_size = false;
+                        for &idx in &pane.selected {
+                            if let Some(entry) = pane.browser.entries().get(idx)
+                                && let Some(s) = entry.size
+                            {
+                                sum += s;
+                                any_size = true;
+                            }
+                        }
+                        any_size.then_some(sum)
+                    }).flatten();
+                    let target = pane
+                        .single_selection()
+                        .and_then(|idx| pane.browser.entries().get(idx))
+                        .map(|entry| details_pane::PreviewTarget {
+                            path: entry.path.clone(),
+                            is_dir: entry.is_dir,
+                            size: entry.size,
+                            modified: entry.modified,
+                            created: entry.created,
+                        });
+                    (count, total_size, pane.browser.path().map(Path::to_path_buf), target)
+                }
+            };
+            self.details_pane.sync_selection(
+                target,
+                self.window.get(),
+                self.settings.as_deref(),
+                previous_display.light_theme,
+                ctx,
+            );
+            let details_frame = panel_surface(surfaces.sidebar, egui::Margin::symmetric(12, 12), 14);
+            let details_action = egui::SidePanel::right("details-pane")
+                .resizable(true)
+                .default_width(330.0)
+                .width_range(240.0..=560.0)
+                .show_separator_line(false)
+                .frame(details_frame)
+                .show(ctx, |ui| {
+                    self.details_pane.show(ui, selected_count, selected_total_size, current_folder.as_deref())
+                })
+                .inner;
+            if let Some(act) = details_action {
+                match act {
+                    details_pane::DetailsAction::Open(path) => {
+                        if path.is_dir() {
+                            self.visit_local(path);
+                        } else if archive::is_archive(&path) {
+                            self.tabs[self.active].active_pane_mut().open_archive(path, ctx);
+                        } else if let Err(error) = open_file(&path) {
+                            self.operation_notice = Some(trf(
+                                "could_not_open_file",
+                                &[("0", folder_name(&path)), ("error", error.to_string())],
+                            ));
+                        }
+                    }
+                    details_pane::DetailsAction::CopyPath(path) => {
+                        ctx.copy_text(path.display().to_string());
+                        self.operation_notice = Some(tr("path_copied_to_the_clipboard").into());
+                    }
+                    details_pane::DetailsAction::Properties(path) => {
+                        if let Err(error) = file_ops::show_properties(self.window.get(), &path) {
+                            self.operation_notice = Some(trf(
+                                "could_not_open_properties",
+                                &[("error", error.to_string())],
+                            ));
+                        }
+                    }
+                    details_pane::DetailsAction::ClosePane => {
+                        self.display.details_pane = false;
+                    }
+                }
+            }
+        } else {
+            self.details_pane.deactivate_web();
+        }
         let editing_name = self.tabs[self.active].active_pane().rename.is_some();
         let action = egui::CentralPanel::default().frame(
             panel_surface(surfaces.files, egui::Margin::symmetric(21, 13), 20)
@@ -4090,6 +5450,15 @@ impl eframe::App for Nfm {
             self.toggle_ftp_bookmark(&server, &path);
             ctx.request_repaint();
         }
+        if let Some(req) = self.tabs[self.active].take_archive_extract_all() {
+            self.extract_dialog = Some(archive::ExtractDialog::new(
+                req.archive,
+                req.selected,
+                req.default_subfolder,
+                req.password,
+            ));
+        }
+        self.tabs[self.active].show_archive_modals_all(ctx);
         self.handle_file_drag(ctx);
         self.show_drop_menu(ctx);
         ftp::conflicts::show(ctx);
@@ -4150,6 +5519,29 @@ impl eframe::App for Nfm {
                 }
             }
         }
+        if let Some(mut dialog) = self.extract_dialog.take() {
+            match dialog.show(ctx) {
+                archive::DialogOutcome::Pending => self.extract_dialog = Some(dialog),
+                archive::DialogOutcome::Cancel => {}
+                archive::DialogOutcome::Submit(kind) => self.start_archive_op(kind),
+            }
+        }
+        if let Some(mut dialog) = self.compress_dialog.take() {
+            match dialog.show(ctx) {
+                archive::DialogOutcome::Pending => self.compress_dialog = Some(dialog),
+                archive::DialogOutcome::Cancel => {}
+                archive::DialogOutcome::Submit(kind) => self.start_archive_op(kind),
+            }
+        }
+        if let Some(mut dialog) = self.archive_password_dialog.take() {
+            match dialog.show(ctx) {
+                archive::DialogOutcome::Pending => self.archive_password_dialog = Some(dialog),
+                archive::DialogOutcome::Cancel => {}
+                archive::DialogOutcome::Submit(kind) => self.start_archive_op(kind),
+            }
+        }
+        self.show_close_confirm_modal(ctx);
+        self.show_restore_session_modal(ctx);
         if previous_view != self.view {
             for tab in &mut self.tabs {
                 tab.reset_scroll_all();
@@ -4183,18 +5575,29 @@ impl eframe::App for Nfm {
                 ctx.request_repaint();
             }
         }
-        if self.operation.is_some() || self.tabs.iter().any(Tab::is_busy_all) {
+        if self.operation.is_some() || self.archive_op.is_some() || self.web_drop.is_some() || self.tabs.iter().any(Tab::is_busy_all) {
             ctx.request_repaint_after(Duration::from_millis(30));
         }
-        let closing = ctx.input(|input| input.viewport().close_requested());
+        if self.file_drag.is_some() || self.scheduled_web_drop.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(16));
+        }
+        let closing = self.allow_close && close_requested;
         let tab = &self.tabs[self.active];
         let context_open = |pane: &Tab| {
-            pane.context_popup.is_open() || pane.remote.as_ref().is_some_and(ftp::RemoteTab::context_open)
+            pane.context_popup.is_open()
+                || pane.remote.as_ref().is_some_and(ftp::RemoteTab::context_open)
+                || pane.archive.as_ref().is_some_and(archive::ArchiveTab::context_open)
         };
         let pane_menu = context_open(tab) || tab.split.as_ref().is_some_and(|split| context_open(&split.secondary));
-        let web_visible = !pane_menu && !closing && !modal_open && self.file_prompt.is_none()
+        // Dosya sürüklenirken WebView2 açık kalır ki kullanıcı Gmail ve yükleme sayfalarına doğrudan bırakabilsin.
+        // Sol panel ve sekme çubuğu sağ tık menüleri de WebView2 tarafından kırpılmaması için kontrol edilir.
+        let device_manager_was_open = web::device_manager_open(ctx);
+        web::show_device_manager(ctx, self.settings.as_deref());
+        let web_visible = !device_manager_was_open && !pane_menu && !closing && !modal_open && self.file_prompt.is_none()
             && self.color_dialog.is_none() && self.ftp_editor.is_none() && self.drop_menu.is_none()
-            && self.file_drag.is_none() && self.drag_reorder.is_none() && self.ftp_hover_popup.is_none()
+            && self.extract_dialog.is_none() && self.compress_dialog.is_none() && self.archive_password_dialog.is_none()
+            && self.drag_reorder.is_none() && self.ftp_hover_popup.is_none()
+            && !glass::is_context_menu_open(ctx)
             && !ctx.memory(|memory| memory.any_popup_open());
         for (index, tab) in self.tabs.iter_mut().enumerate() {
             let visible = index == self.active && web_visible;
@@ -4208,12 +5611,17 @@ impl eframe::App for Nfm {
                 }
             }
         }
+        self.details_pane.present(self.display.details_pane && web_visible, ctx.pixels_per_point());
         self.finish_drag_reorder(ctx);
         chrome::resize_border(ctx);
         self.window_tracker.observe(ctx, self.settings.as_deref());
     }
 
     fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
+        if !self.allow_close {
+            self.save_session();
+        }
+        self.details_pane.on_exit();
         for tab in &mut self.tabs {
             tab.web = None;
             if let Some(split) = &mut tab.split {
@@ -4345,6 +5753,19 @@ fn open_file(path: &Path) -> io::Result<()> {
     } else {
         Err(io::Error::other(trf("windows_shell_error_code", &[("result", format!("{}", result))])))
     }
+}
+
+// Yeni sekme ve pencere açılırken geçerli başlangıç klasörünü etkin sekmeden önce tercih eder.
+fn resolve_new_tab_folder(
+    startup: Option<PathBuf>,
+    active_folder: Option<PathBuf>,
+    home: Option<PathBuf>,
+) -> Option<PathBuf> {
+    startup
+        .filter(|path| path.is_dir())
+        .or(active_folder)
+        .or(home)
+        .or_else(|| env::current_dir().ok())
 }
 
 fn parse_launch_args<I>(args: I) -> (bool, Option<PathBuf>)
@@ -5106,5 +6527,138 @@ mod file_panel_tests {
         secondary.web = Some(web::Tab::new());
         split_tab.open_split_with(secondary);
         assert_eq!(active_web_bookmark_target(&split_tab), Some(31));
+    }
+
+    #[test]
+    fn new_tab_folder_prefers_valid_startup_folder_over_active_tab() {
+        let startup_dir = tempfile::tempdir().unwrap();
+        let active_dir = tempfile::tempdir().unwrap();
+        let home_dir = tempfile::tempdir().unwrap();
+        let missing_dir = startup_dir.path().join("yok");
+
+        // Geçerli bir başlangıç klasörü varsa etkin sekmenin klasörüne tercih edilir.
+        assert_eq!(
+            resolve_new_tab_folder(
+                Some(startup_dir.path().to_path_buf()),
+                Some(active_dir.path().to_path_buf()),
+                Some(home_dir.path().to_path_buf()),
+            ),
+            Some(startup_dir.path().to_path_buf())
+        );
+
+        // Başlangıç klasörü boşsa etkin sekmenin klasörü kullanılır.
+        assert_eq!(
+            resolve_new_tab_folder(
+                None,
+                Some(active_dir.path().to_path_buf()),
+                Some(home_dir.path().to_path_buf()),
+            ),
+            Some(active_dir.path().to_path_buf())
+        );
+
+        // Başlangıç klasörü diskte mevcut değilse önce etkin sekme, o da yoksa ana klasör kullanılır.
+        assert_eq!(
+            resolve_new_tab_folder(
+                Some(missing_dir.clone()),
+                Some(active_dir.path().to_path_buf()),
+                Some(home_dir.path().to_path_buf()),
+            ),
+            Some(active_dir.path().to_path_buf())
+        );
+        assert_eq!(
+            resolve_new_tab_folder(
+                Some(missing_dir),
+                None,
+                Some(home_dir.path().to_path_buf()),
+            ),
+            Some(home_dir.path().to_path_buf())
+        );
+    }
+
+    #[test]
+    fn web_drop_filters_only_files_and_flags_skipped_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let file_a = dir.path().join("fatura.pdf");
+        let file_b = dir.path().join("sunum.pptx");
+        let sub_dir = dir.path().join("Klasor");
+        fs::write(&file_a, b"pdf").unwrap();
+        fs::write(&file_b, b"pptx").unwrap();
+        fs::create_dir(&sub_dir).unwrap();
+
+        let (only_files, skipped_none) = filter_local_files_for_web(&[file_a.clone(), file_b.clone()]);
+        assert_eq!(only_files, vec![file_a.clone(), file_b.clone()]);
+        assert!(!skipped_none);
+
+        let (mixed_files, skipped_mixed) = filter_local_files_for_web(&[file_a.clone(), sub_dir.clone()]);
+        assert_eq!(mixed_files, vec![file_a.clone()]);
+        assert!(skipped_mixed);
+
+        let (only_dirs, skipped_all) = filter_local_files_for_web(&[sub_dir.clone()]);
+        assert!(only_dirs.is_empty());
+        assert!(skipped_all);
+
+        let local_drag = FileDrag::from_local(vec![file_a.clone(), sub_dir], 1, FileDragButton::Primary);
+        assert!(local_drag.web_has_skipped_dirs());
+        assert_eq!(local_drag.web_summary(), "fatura.pdf");
+
+        let ftp_source = file_ops::RemoteCopy {
+            server: "sunucu".into(),
+            endpoint: "127.0.0.1:21".into(),
+            user: "demo".into(),
+            items: vec![
+                file_ops::RemoteItem { path: "/belgeler".into(), name: "belgeler".into(), directory: true },
+                file_ops::RemoteItem { path: "/rapor.pdf".into(), name: "rapor.pdf".into(), directory: false },
+            ],
+        };
+        let (ftp_files, ftp_skipped) = filter_ftp_items_for_web(&ftp_source);
+        assert_eq!(ftp_files.len(), 1);
+        assert_eq!(ftp_files[0].name, "rapor.pdf");
+        assert!(ftp_skipped);
+
+        let ftp_drag = FileDrag::from_ftp(ftp_source, 2, FileDragButton::Primary);
+        assert!(ftp_drag.web_has_skipped_dirs());
+        assert_eq!(ftp_drag.web_summary(), "rapor.pdf");
+
+        let mut web_tab = Tab::new(9, None, false);
+        assert!(!web_tab.has_web_pane());
+        web_tab.web = Some(web::Tab::new());
+        assert!(web_tab.has_web_pane());
+    }
+
+    #[test]
+    fn capture_pane_serializes_local_web_and_archive_tabs() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut local_tab = Tab::new(1, Some(dir.path().to_path_buf()), false);
+        finish_loading(&mut local_tab);
+        assert_eq!(
+            Nfm::capture_pane(&local_tab),
+            Some(session::SavedPane::Local {
+                path: dir.path().to_path_buf(),
+            })
+        );
+
+        let mut web_tab = Tab::new(2, None, false);
+        let mut web = web::Tab::new();
+        web.open_url(0, None, "https://example.com/inbox");
+        web_tab.web = Some(web);
+        assert_eq!(
+            Nfm::capture_pane(&web_tab),
+            Some(session::SavedPane::Web {
+                url: "https://example.com/inbox".to_owned(),
+                title: tr("web").to_owned(),
+            })
+        );
+
+        let zip_path = dir.path().join("arsiv.zip");
+        archive::engine::create_zip(&[], &zip_path, None).ok();
+        let ctx = egui::Context::default();
+        let mut archive_tab = Tab::new(3, None, false);
+        archive_tab.open_archive(zip_path.clone(), &ctx);
+        assert_eq!(
+            Nfm::capture_pane(&archive_tab),
+            Some(session::SavedPane::Archive {
+                archive_path: zip_path,
+            })
+        );
     }
 }

@@ -134,7 +134,8 @@ BOOL nfm_web_take_focus(OwnedTab* tab) {
 }
 
 HRESULT nfm_web_navigate(OwnedTab* tab, PCWSTR url) {
-    if (!web_address(url)) return E_INVALIDARG;
+    // Önizleme paneli kapatıldığında medya oynatmayı durdurmak için about:blank navigasyonuna da izin verilir.
+    if (!web_address(url) && (!url || wcscmp(url, L"about:blank") != 0)) return E_INVALIDARG;
     if ((*tab)->status == S_FALSE) {
         (*tab)->initial_url = url;
         return S_OK;
@@ -160,6 +161,19 @@ BOOL nfm_web_can_go(OwnedTab* tab, BOOL forward) {
     return result;
 }
 
+HRESULT nfm_web_emulate_device(OwnedTab* tab, PCWSTR metrics, BOOL touch) {
+    auto& view = **tab;
+    if (!view.web || view.status != S_OK) return E_PENDING;
+    auto completed = Callback<ICoreWebView2CallDevToolsProtocolMethodCompletedHandler>(
+        [](HRESULT, PCWSTR) -> HRESULT { return S_OK; });
+    HRESULT result = view.web->CallDevToolsProtocolMethod(
+        metrics ? L"Emulation.setDeviceMetricsOverride" : L"Emulation.clearDeviceMetricsOverride",
+        metrics ? metrics : L"{}", completed.Get());
+    if (FAILED(result)) return result;
+    return view.web->CallDevToolsProtocolMethod(L"Emulation.setTouchEmulationEnabled",
+        touch ? LR"({"enabled":true,"maxTouchPoints":5})" : LR"({"enabled":false})", completed.Get());
+}
+
 HRESULT nfm_web_open_devtools(OwnedTab* tab) {
     auto& view = **tab;
     return view.web && view.status == S_OK ? view.web->OpenDevToolsWindow() : E_PENDING;
@@ -171,5 +185,25 @@ void nfm_web_go(OwnedTab* tab, int direction) {
         else if (direction > 0) web->GoForward();
         else web->Reload();
     }
+}
+
+// WebView2 denetleyicisine programatik klavye ve fare odağı verir.
+HRESULT nfm_web_focus(OwnedTab* tab) {
+    if (auto& controller = (*tab)->controller; controller && (*tab)->status == S_OK) {
+        return controller->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+    }
+    return E_FAIL;
+}
+
+// CDP Input.dispatchDragEvent yöntemiyle dosya sürükleme ve bırakma olaylarını sayfaya iletir.
+HRESULT nfm_web_dispatch_drag(OwnedTab* tab, PCWSTR params_json) {
+    if (!params_json) return E_INVALIDARG;
+    auto& web = (*tab)->web;
+    if (!web || (*tab)->status != S_OK) return E_FAIL;
+    return web->CallDevToolsProtocolMethod(
+        L"Input.dispatchDragEvent",
+        params_json,
+        Callback<ICoreWebView2CallDevToolsProtocolMethodCompletedHandler>(
+            [](HRESULT, PCWSTR) -> HRESULT { return S_OK; }).Get());
 }
 }
