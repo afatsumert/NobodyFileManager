@@ -16,6 +16,7 @@ unsafe extern "C" {
     fn nfm_web_info(tab: *mut c_void, title: i32) -> *mut u16;
     fn nfm_web_can_go(tab: *mut c_void, forward: i32) -> i32;
     fn nfm_web_go(tab: *mut c_void, direction: i32);
+    fn nfm_web_open_devtools(tab: *mut c_void) -> i32;
 }
 
 struct Controller(NonNull<c_void>);
@@ -190,6 +191,11 @@ impl Tab {
         }
         let bookmark = self.bookmark();
         let saved = bookmark.as_ref().is_some_and(|page| bookmarks.iter().any(|item| item.url == page.url));
+        let devtools_ready = !busy && self.controller.as_ref().is_some_and(|controller| controller.status() == 0);
+        let mut open_devtools = devtools_ready && ui.input_mut(|input| {
+            input.consume_key(Modifiers::NONE, Key::F12)
+                || input.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::I)
+        });
         let (mut toggle, mut submit) = (None, None);
         ui.add_space(TOOLBAR_PADDING);
         ui.horizontal(|ui| {
@@ -209,6 +215,8 @@ impl Tab {
             if icons::button(ui, icon, tip, None, bookmark.is_some() && !busy, false).clicked() {
                 toggle = bookmark;
             }
+            let response = icons::button(ui, Icon::Code, tr("developer_tools"), Some("F12"), devtools_ready, false);
+            open_devtools |= response.clicked();
             let width = (ui.available_width() - 54.0).max(1.0);
             submit = self.address_field(ui, id, width, busy).1;
             if ui.add_enabled(!busy, egui::Button::new(tr("go")).min_size(vec2(40.0, ADDRESS_HEIGHT))).clicked() {
@@ -216,6 +224,9 @@ impl Tab {
             }
         });
         ui.add_space(TOOLBAR_PADDING);
+        if open_devtools && let Some(controller) = &self.controller {
+            unsafe { nfm_web_open_devtools(controller.pointer()) };
+        }
         if let Some(complete) = submit {
             self.navigate(parent, profile, complete);
         }
@@ -377,6 +388,7 @@ mod tests {
                     let bounds = RECT { left: 4, top: 4, right: 580, bottom: 360 };
                     nfm_web_place(view.pointer(), &bounds);
                     if view.info(true) == "NFM WebView2 Test" {
+                        assert!(nfm_web_open_devtools(view.pointer()) >= 0, "WebView2 did not open DevTools");
                         loaded = view.info(false) == url;
                         break;
                     }

@@ -39,6 +39,8 @@ static HRESULT prepare(const OwnedTab& tab, ICoreWebView2Controller* controller)
     if (FAILED(result)) return result;
     result = settings->put_AreHostObjectsAllowed(FALSE);
     if (FAILED(result)) return result;
+    result = settings->put_AreDevToolsEnabled(TRUE);
+    if (FAILED(result)) return result;
 
     auto navigation = Callback<ICoreWebView2NavigationStartingEventHandler>(
         [](ICoreWebView2*, ICoreWebView2NavigationStartingEventArgs* args) -> HRESULT {
@@ -156,6 +158,11 @@ BOOL nfm_web_can_go(OwnedTab* tab, BOOL forward) {
         else web->get_CanGoBack(&result);
     }
     return result;
+}
+
+HRESULT nfm_web_open_devtools(OwnedTab* tab) {
+    auto& view = **tab;
+    return view.web && view.status == S_OK ? view.web->OpenDevToolsWindow() : E_PENDING;
 }
 
 void nfm_web_go(OwnedTab* tab, int direction) {
