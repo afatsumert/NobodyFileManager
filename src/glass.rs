@@ -235,12 +235,7 @@ pub fn modal<R>(
 }
 
 pub fn primary_button(ui: &mut Ui, label: &str, enabled: bool) -> Response {
-    let dark = ui.visuals().dark_mode;
-    let fill = if dark {
-        Color32::from_rgb(74, 138, 198)
-    } else {
-        Color32::from_rgb(42, 108, 174)
-    };
+    let fill = crate::theme::accent(ui.visuals().dark_mode);
     accent_button(ui, label, enabled, fill)
 }
 
@@ -303,12 +298,7 @@ pub fn secondary_button(ui: &mut Ui, label: &str, enabled: bool) -> Response {
 pub fn segment_button(ui: &mut Ui, label: &str, selected: bool, width: f32) -> Response {
     let dark = ui.visuals().dark_mode;
     let (fill, text_color, border) = if selected {
-        let accent = if dark {
-            Color32::from_rgb(74, 138, 198)
-        } else {
-            Color32::from_rgb(42, 108, 174)
-        };
-        (accent, Color32::WHITE, Stroke::NONE)
+        (crate::theme::accent(dark), Color32::WHITE, Stroke::NONE)
     } else {
         let bg = if dark {
             Color32::from_rgba_unmultiplied(56, 60, 66, 185)

@@ -5,16 +5,25 @@ mod archive;
 mod backdrop;
 mod browser;
 mod chrome;
+mod clipboard_center;
+mod computer;
+mod devices;
 mod details_pane;
 mod display;
+mod drive_art;
 mod file_art;
 mod favorites;
 mod file_layout;
 mod file_menu;
 mod file_ops;
+mod properties;
+mod transfer;
 mod folder_art;
+mod folder_default;
 mod folder_colors;
 mod folder_previews;
+mod folder_sorts;
+mod open_with;
 mod ftp;
 mod glass;
 mod icons;
@@ -27,17 +36,19 @@ mod session;
 mod shortcuts;
 mod terminal;
 mod theme;
+mod type_ahead;
 mod web;
 mod updates;
 
 use crate::i18n::{text as tr, interpolate as trf};
 use address_bar::AddressBar;
-use browser::Browser;
+use browser::{Browser, Location};
 use display::{DisplayOptions, View};
 use file_layout::{FileLayout, FileVisuals};
 use file_menu::{Command, Prompt, PromptKind, PromptResult};
 use folder_colors::{ColorAction, ColorDialog, FolderColors};
 use folder_previews::FolderPreviews;
+use folder_sorts::FolderSorts;
 use image_previews::ImagePreviews;
 use eframe::egui::{
     self, Align, Color32, Id, Key, Layout, Rect, Response, RichText, Sense,
@@ -62,7 +73,6 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows_sys::Win32::{
     Foundation::POINT,
     Graphics::Gdi::ScreenToClient,
-    Storage::FileSystem::GetLogicalDrives,
     UI::{
         Input::KeyboardAndMouse::{GetAsyncKeyState, GetKeyState, VK_CONTROL, VK_LBUTTON, VK_RBUTTON},
         Shell::ShellExecuteW,
@@ -93,6 +103,22 @@ fn toolbar_area<T>(ui: &mut Ui, content: impl FnOnce(&mut Ui) -> T) -> T {
 
 struct FtpHoverPopup {
     server_name: String,
+    trigger: Rect,
+    popup_rect: Rect,
+}
+
+// Sol panelde daraltılmış bölüm başlığına gelindiğinde sağda açılan liste türleri.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SidebarHoverSection {
+    QuickAccess,
+    Locations,
+    WebBookmarks,
+    FtpServers,
+}
+
+// Daraltılmış sol panel bölümü için sağda açılan cam liste penceresinin durumu.
+struct SidebarHoverPopup {
+    section: SidebarHoverSection,
     trigger: Rect,
     popup_rect: Rect,
 }
@@ -384,11 +410,13 @@ struct Nfm {
     revealed_tab: Option<u64>,
     home: Option<PathBuf>,
     places: Vec<(String, PathBuf)>,
+    drive_mask: u32,
     favorites: Vec<PathBuf>,
     web_bookmarks: Vec<web::Bookmark>,
     ftp_servers: Vec<ftp::Profile>,
     ftp_editor: Option<ftp::Editor>,
     ftp_hover_popup: Option<FtpHoverPopup>,
+    sidebar_hover_popup: Option<SidebarHoverPopup>,
     drag_reorder: Option<DragReorder>,
     file_drag: Option<FileDrag>,
     drop_menu: Option<DropMenu>,
@@ -398,6 +426,8 @@ struct Nfm {
     web_tab_hover: Option<(usize, Instant)>,
     settings: Option<PathBuf>,
     settings_error: Option<String>,
+    settings_open: bool,
+    settings_window_pos: Option<egui::Pos2>,
     view: View,
     display: DisplayOptions,
     zoom_wheel: f32,
@@ -405,8 +435,11 @@ struct Nfm {
     image_previews: ImagePreviews,
     updates: updates::Checker,
     folder_colors: FolderColors,
+    folder_sorts: FolderSorts,
     color_dialog: Option<ColorDialog>,
+    properties: Option<properties::Properties>,
     operation: Option<file_ops::Pending>,
+    completed_transfer: Option<std::sync::Arc<transfer::Transfer>>,
     operation_notice: Option<String>,
     file_prompt: Option<Prompt>,
     archive_op: Option<archive::PendingArchiveOp>,
@@ -414,6 +447,9 @@ struct Nfm {
     compress_dialog: Option<archive::CompressDialog>,
     archive_password_dialog: Option<archive::PasswordDialog>,
     details_pane: details_pane::DetailsPane,
+    clipboard_center: clipboard_center::ClipboardCenter,
+    clipboard_button_rect: Option<Rect>,
+    paste_dialog: Option<clipboard_center::PasteDialog>,
     terminal: terminal::Pane,
     window: Rc<Cell<isize>>,
     window_corners: chrome::WindowCorners,
@@ -433,9 +469,12 @@ struct Tab {
     web: Option<web::Tab>,
     archive: Option<archive::ArchiveTab>,
     browser: Browser,
+    drives: computer::List,
     address: AddressBar,
     query: String,
     filtered: Option<Vec<usize>>,
+    type_ahead: type_ahead::Prefix,
+    reveal_selection: bool,
     show_hidden: bool,
     selected: BTreeSet<usize>,
     selection_anchor: Option<usize>,
@@ -511,20 +550,21 @@ impl Nfm {
                 FolderColors::default()
             }),
         );
+        let folder_sorts = settings.as_deref().map_or_else(
+            FolderSorts::default,
+            |directory| FolderSorts::read(directory).unwrap_or_else(|error| {
+                settings_error = Some(trf("could_not_read_folder_sorts", &[("error", format!("{}", error))]));
+                FolderSorts::default()
+            }),
+        );
         let home = env::var_os("USERPROFILE").map(PathBuf::from);
         let mut places = Vec::new();
         if let Some(home) = &home {
             places.push((tr("home_folder").into(), home.clone()));
         }
 
-        // GetLogicalDrives reads the assigned drive letters without opening the volumes.
-        let drives = unsafe { GetLogicalDrives() };
-        for index in 0..26 {
-            if drives & (1 << index) != 0 {
-                let letter = char::from(b'A' + index);
-                places.push((format!("{letter}:"), PathBuf::from(format!("{letter}:\\"))));
-            }
-        }
+        let drive_mask = computer::mask();
+        places.extend(computer::roots(drive_mask).map(|(letter, path)| (format!("{letter}:"), path)));
 
         let start = cli_start
             .clone()
@@ -563,11 +603,13 @@ impl Nfm {
             revealed_tab: None,
             home,
             places,
+            drive_mask,
             favorites,
             web_bookmarks,
             ftp_servers,
             ftp_editor: None,
             ftp_hover_popup: None,
+            sidebar_hover_popup: None,
             drag_reorder: None,
             file_drag: None,
             drop_menu: None,
@@ -577,6 +619,8 @@ impl Nfm {
             web_tab_hover: None,
             settings,
             settings_error,
+            settings_open: false,
+            settings_window_pos: None,
             view,
             display,
             zoom_wheel: 0.0,
@@ -584,8 +628,11 @@ impl Nfm {
             image_previews: ImagePreviews::new(&cc.egui_ctx),
             updates: updates::Checker::default(),
             folder_colors,
+            folder_sorts,
             color_dialog: None,
+            properties: None,
             operation: None,
+            completed_transfer: None,
             operation_notice: None,
             file_prompt: None,
             archive_op: None,
@@ -593,6 +640,9 @@ impl Nfm {
             compress_dialog: None,
             archive_password_dialog: None,
             details_pane: details_pane::DetailsPane::default(),
+            clipboard_center: clipboard_center::ClipboardCenter::default(),
+            clipboard_button_rect: None,
+            paste_dialog: None,
             terminal: terminal::Pane::default(),
             window,
             window_corners: chrome::WindowCorners::default(),
@@ -853,6 +903,9 @@ impl Nfm {
                 archive_path: archive.archive_path().to_path_buf(),
             });
         }
+        if pane.browser.is_computer() {
+            return Some(session::SavedPane::Computer);
+        }
         pane.browser
             .path()
             .or_else(|| pane.browser.loading())
@@ -920,6 +973,12 @@ impl Nfm {
         let id = self.next_tab_id;
         let show_hidden = self.display.show_hidden;
         match saved {
+            session::SavedPane::Computer => {
+                self.next_tab_id += 1;
+                let mut tab = Tab::new(id, None, show_hidden);
+                tab.visit_computer();
+                Some(tab)
+            }
             session::SavedPane::Local { path } => {
                 if !path.is_dir() {
                     return None;
@@ -1189,6 +1248,19 @@ impl Nfm {
             self.add_tab(Some(path));
         } else {
             pane.visit(path);
+        }
+    }
+
+    fn visit_computer(&mut self, new_tab: bool) {
+        let pane = self.tabs[self.active].active_pane();
+        if new_tab || (!pane.picker && (pane.remote.is_some() || pane.web.is_some())) {
+            let mut tab = Tab::new(self.next_tab_id, None, self.display.show_hidden);
+            self.next_tab_id += 1;
+            tab.visit_computer();
+            self.tabs.push(tab);
+            self.active = self.tabs.len() - 1;
+        } else {
+            self.tabs[self.active].active_pane_mut().visit_computer();
         }
     }
 
@@ -1574,6 +1646,34 @@ impl Nfm {
                 }
             }
 
+            let clip_active = self.clipboard_center.is_open();
+            let (clip_rect, clip_btn) = ui.allocate_exact_size(vec2(34.0, 34.0), Sense::click());
+            self.clipboard_button_rect = Some(clip_rect);
+            if clip_active {
+                let dark = ui.visuals().dark_mode;
+                let fill = if dark {
+                    Color32::from_rgba_unmultiplied(74, 138, 198, 52)
+                } else {
+                    Color32::from_rgba_unmultiplied(42, 108, 174, 34)
+                };
+                ui.painter().rect_filled(clip_rect.shrink(2.0), 8, fill);
+            }
+            let clip_color = if clip_active {
+                ui.visuals().selection.stroke.color
+            } else {
+                theme::muted(ui)
+            };
+            paint_tab_action(ui, clip_rect, &clip_btn, Icon::Clipboard, clip_color, 17.0);
+            let clip_tip = if self.clipboard_center.count() > 0 {
+                format!("{} ({})", tr("clipboard_history"), self.clipboard_center.count())
+            } else {
+                tr("clipboard_history").to_owned()
+            };
+            clip_btn.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, &clip_tip));
+            if clip_btn.on_hover_text(&clip_tip).clicked() {
+                self.clipboard_center.toggle_open();
+            }
+
             let details_active = self.display.details_pane;
             let (details_rect, details_btn) = ui.allocate_exact_size(vec2(34.0, 34.0), Sense::click());
             if details_active {
@@ -1630,11 +1730,76 @@ impl Nfm {
         }
     }
 
+    // Web yer imini mevcut web bölmesinde ya da yeni bir web sekmesinde açar.
+    fn open_web_bookmark(&mut self, address: String, new_tab: bool) {
+        if new_tab {
+            self.new_web_tab();
+            if let Some(web) = &mut self.tabs[self.active].web {
+                web.open_url(self.window.get(), self.settings.as_deref(), &address);
+            }
+            return;
+        }
+        if let Some(target_id) = active_web_bookmark_target(&self.tabs[self.active]) {
+            let tab = &mut self.tabs[self.active];
+            let web = if tab.id == target_id {
+                if let Some(split) = &mut tab.split { split.active = ActivePane::Primary; }
+                tab.web.as_mut()
+            } else {
+                tab.split.as_mut().and_then(|split| {
+                    split.active = ActivePane::Secondary;
+                    split.secondary.web.as_mut()
+                })
+            };
+            if let Some(web) = web {
+                web.open_url(self.window.get(), self.settings.as_deref(), &address);
+            }
+        } else {
+            // Dosya sekmesi açıkken yer imine tıklanınca bağlantı yeni web sekmesinde açılır.
+            self.new_web_tab();
+            if let Some(web) = &mut self.tabs[self.active].web {
+                web.open_url(self.window.get(), self.settings.as_deref(), &address);
+            }
+        }
+    }
+
+    // Daraltılmış sol panel bölüm başlığının üzerine gelindiğinde sağda liste penceresini tetikler.
+    fn trigger_sidebar_hover(
+        &mut self,
+        section: SidebarHoverSection,
+        response: &Response,
+        collapsed: bool,
+        has_items: bool,
+        dragging_any: bool,
+    ) {
+        if !collapsed || !has_items {
+            if self.sidebar_hover_popup.as_ref().is_some_and(|popup| popup.section == section) {
+                self.sidebar_hover_popup = None;
+            }
+            return;
+        }
+        if !dragging_any && response.hovered() && !response.context_menu_opened() {
+            let existing_rect = self
+                .sidebar_hover_popup
+                .as_ref()
+                .filter(|popup| popup.section == section)
+                .map_or(Rect::NOTHING, |popup| popup.popup_rect);
+            self.ftp_hover_popup = None;
+            self.sidebar_hover_popup = Some(SidebarHoverPopup {
+                section,
+                trigger: response.rect,
+                popup_rect: existing_rect,
+            });
+        }
+    }
+
     fn web_bookmarks_sidebar(&mut self, ui: &mut Ui, compact: bool) {
-        let target = active_web_bookmark_target(&self.tabs[self.active]);
+        let dragging_any = self.drag_reorder.is_some() || self.file_drag.is_some();
         if !compact {
-            section_header(ui, tr("web_bookmarks"), &mut self.display.web_bookmarks_collapsed);
-            if self.display.web_bookmarks_collapsed {
+            let header = section_header(ui, tr("web_bookmarks"), &mut self.display.web_bookmarks_collapsed);
+            let collapsed = self.display.web_bookmarks_collapsed;
+            let has_items = !self.web_bookmarks.is_empty();
+            self.trigger_sidebar_hover(SidebarHoverSection::WebBookmarks, &header, collapsed, has_items, dragging_any);
+            if collapsed {
                 ui.add_space(6.0);
                 return;
             }
@@ -1664,35 +1829,90 @@ impl Nfm {
         }
         if let Some(bookmark) = remove { self.toggle_web_bookmark(bookmark); }
         if let Some(address) = open_new_tab {
-            self.new_web_tab();
-            if let Some(web) = &mut self.tabs[self.active].web {
-                web.open_url(self.window.get(), self.settings.as_deref(), &address);
-            }
+            self.open_web_bookmark(address, true);
         } else if let Some(address) = open {
-            if let Some(target_id) = target {
-                let tab = &mut self.tabs[self.active];
-                let web = if tab.id == target_id {
-                    if let Some(split) = &mut tab.split { split.active = ActivePane::Primary; }
-                    tab.web.as_mut()
-                } else {
-                    tab.split.as_mut().and_then(|split| {
-                        split.active = ActivePane::Secondary;
-                        split.secondary.web.as_mut()
-                    })
-                };
-                if let Some(web) = web {
-                    web.open_url(self.window.get(), self.settings.as_deref(), &address);
-                }
-            } else {
-                // Dosya sekmesi açıkken yer imine tıklanınca bağlantı yeni web sekmesinde açılır.
-                self.new_web_tab();
-                if let Some(web) = &mut self.tabs[self.active].web {
-                    web.open_url(self.window.get(), self.settings.as_deref(), &address);
-                }
-            }
+            self.open_web_bookmark(address, false);
         }
         if !compact || !self.web_bookmarks.is_empty() {
             ui.add_space(6.0);
+        }
+    }
+
+    // Ayarlar penceresini açar; zaten açıksa simge durumundan çıkarıp öne getirir.
+    fn open_settings_window(&mut self, ctx: &egui::Context) {
+        let viewport_id = display::settings_viewport_id();
+        if self.settings_open {
+            ctx.send_viewport_cmd_to(viewport_id, egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd_to(viewport_id, egui::ViewportCommand::Focus);
+            ctx.request_repaint_of(viewport_id);
+            return;
+        }
+        // İlk açılışta ayarlar penceresini ana pencerenin ortasına hizala.
+        self.settings_window_pos = ctx.input(|input| input.viewport().outer_rect).map(|outer| {
+            let size = display::SETTINGS_WINDOW_SIZE;
+            egui::pos2(
+                outer.center().x - size[0] * 0.5,
+                outer.center().y - size[1] * 0.5,
+            )
+        });
+        self.settings_open = true;
+        ctx.request_repaint();
+    }
+
+    // Ayarları ayrı bir işletim sistemi penceresinde çizer ve bölme/görünüm tercihlerini eşitler.
+    fn show_settings_window(&mut self, ctx: &egui::Context) {
+        if !self.settings_open {
+            self.settings_window_pos = None;
+            return;
+        }
+        let current_folder = self.tabs[self.active]
+            .active_pane()
+            .browser
+            .path()
+            .map(Path::to_path_buf);
+        let mut open = self.settings_open;
+        if self.tabs[self.active].split.is_some() {
+            // Bölünmüş görünümdeyken Ayarlar yalnızca etkin bölmenin görünümünü ve simge boyutunu değiştirir.
+            let pane_view_before = self.tabs[self.active].active_pane().effective_view(self.view);
+            let pane_size_before = self.tabs[self.active]
+                .active_pane()
+                .effective_icon_size(self.display.icon_size);
+            let mut pane_view = pane_view_before;
+            let saved_global_size = self.display.icon_size;
+            self.display.icon_size = pane_size_before;
+            self.display.show_window(ctx, &mut open, self.settings_window_pos, &mut pane_view, current_folder.as_deref());
+            let pane_size_after = self.display.icon_size;
+            self.display.icon_size = saved_global_size;
+            if pane_view != pane_view_before {
+                let pane = self.tabs[self.active].active_pane_mut();
+                pane.view = Some(pane_view);
+                pane.reset_scroll = true;
+                ctx.request_repaint();
+            }
+            if pane_size_after != pane_size_before {
+                let pane = self.tabs[self.active].active_pane_mut();
+                pane.icon_size = Some(pane_size_after);
+                ctx.request_repaint();
+            }
+        } else {
+            let mut pane_view = self.tabs[self.active].effective_view(self.view);
+            let view_before = pane_view;
+            let size_before = self.display.icon_size;
+            self.display.icon_size = self.tabs[self.active].effective_icon_size(size_before);
+            self.display.show_window(ctx, &mut open, self.settings_window_pos, &mut pane_view, current_folder.as_deref());
+            if pane_view != view_before {
+                self.tabs[self.active].view = Some(pane_view);
+                self.view = pane_view;
+                ctx.request_repaint();
+            }
+            if self.display.icon_size != size_before {
+                self.tabs[self.active].icon_size = Some(self.display.icon_size);
+                ctx.request_repaint();
+            }
+        }
+        self.settings_open = open;
+        if !self.settings_open {
+            self.settings_window_pos = None;
         }
     }
 
@@ -1700,66 +1920,146 @@ impl Nfm {
         let compact = self.display.sidebar_collapsed;
         ui.spacing_mut().item_spacing.y = 7.0;
         egui::TopBottomPanel::bottom("places-footer")
-            .exact_height(if compact { 65.0 } else { 34.0 })
+            .exact_height(if compact { 96.0 } else { 66.0 })
             .show_separator_line(false)
             .frame(egui::Frame::NONE)
             .show_inside(ui, |ui| {
-                let layout = if compact { Layout::top_down(Align::Center) }
-                    else { Layout::left_to_right(Align::Center) };
-                ui.with_layout(layout, |ui| {
-                    let settings = icons::button(ui, Icon::Settings, tr("settings"), None, true, false);
-                    if !compact {
-                        ui.add_space((ui.available_width() - 28.0 - ui.spacing().item_spacing.x).max(0.0));
-                    }
-                    let toggle = if compact { tr("expand_sidebar") } else { tr("collapse_sidebar") };
-                    let toggle_icon = if compact { Icon::SidebarOpen } else { Icon::SidebarClose };
-                    if icons::button(ui, toggle_icon, toggle, None, true, false).clicked() {
-                        self.display.sidebar_collapsed = !compact;
-                        ui.ctx().request_repaint();
-                    }
-                    let current_folder = self.tabs[self.active]
+                let mut open_terminal_clicked = false;
+                if compact {
+                    ui.with_layout(Layout::top_down(Align::Center), |ui| {
+                        let settings = icons::toggle(ui, Icon::Settings, tr("settings"), true, self.settings_open, 17.0);
+                        if settings.clicked() {
+                            self.open_settings_window(ui.ctx());
+                        }
+                        let term = icons::toggle(ui, Icon::Code, tr("open_terminal"), true, self.terminal.visible(), 17.0);
+                        if term.clicked() {
+                            open_terminal_clicked = true;
+                        }
+                        let toggle = tr("expand_sidebar");
+                        if icons::button(ui, Icon::SidebarOpen, toggle, None, true, false).clicked() {
+                            self.display.sidebar_collapsed = false;
+                            ui.ctx().request_repaint();
+                        }
+                    });
+                } else {
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        ui.horizontal(|ui| {
+                            let settings = icons::toggle(ui, Icon::Settings, tr("settings"), true, self.settings_open, 17.0);
+                            if settings.clicked() {
+                                self.open_settings_window(ui.ctx());
+                            }
+                            ui.add_space((ui.available_width() - 28.0 - ui.spacing().item_spacing.x).max(0.0));
+                            if icons::button(ui, Icon::SidebarClose, tr("collapse_sidebar"), None, true, false).clicked() {
+                                self.display.sidebar_collapsed = true;
+                                ui.ctx().request_repaint();
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            // Ayarlar ikonunun hemen altında Terminal Aç kısayolu.
+                            let term = icons::toggle(ui, Icon::Code, tr("open_terminal"), true, self.terminal.visible(), 17.0);
+                            if term.clicked() {
+                                open_terminal_clicked = true;
+                            }
+                        });
+                    });
+                }
+                if open_terminal_clicked {
+                    let folder = self.tabs[self.active]
                         .active_pane()
                         .browser
                         .path()
-                        .map(Path::to_path_buf);
-                    if self.tabs[self.active].split.is_some() {
-                        // Bölünmüş görünümdeyken Ayarlar yalnızca etkin bölmenin görünümünü ve simge boyutunu değiştirir.
-                        let pane_view_before = self.tabs[self.active].active_pane().effective_view(self.view);
-                        let pane_size_before = self.tabs[self.active]
-                            .active_pane()
-                            .effective_icon_size(self.display.icon_size);
-                        let mut pane_view = pane_view_before;
-                        let saved_global_size = self.display.icon_size;
-                        self.display.icon_size = pane_size_before;
-                        self.display.menu(ui, &settings, &mut pane_view, current_folder.as_deref());
-                        let pane_size_after = self.display.icon_size;
-                        self.display.icon_size = saved_global_size;
-                        if pane_view != pane_view_before {
-                            let pane = self.tabs[self.active].active_pane_mut();
-                            pane.view = Some(pane_view);
-                            pane.reset_scroll = true;
-                        }
-                        if pane_size_after != pane_size_before {
-                            let pane = self.tabs[self.active].active_pane_mut();
-                            pane.icon_size = Some(pane_size_after);
-                        }
-                    } else {
-                        let mut pane_view = self.tabs[self.active].effective_view(self.view);
-                        let view_before = pane_view;
-                        let size_before = self.display.icon_size;
-                        self.display.icon_size = self.tabs[self.active].effective_icon_size(size_before);
-                        self.display.menu(ui, &settings, &mut pane_view, current_folder.as_deref());
-                        if pane_view != view_before {
-                            self.tabs[self.active].view = Some(pane_view);
-                            self.view = pane_view;
-                        }
-                        if self.display.icon_size != size_before {
-                            self.tabs[self.active].icon_size = Some(self.display.icon_size);
-                        }
+                        .map(Path::to_path_buf)
+                        .or_else(|| self.home.clone())
+                        .unwrap_or_else(|| PathBuf::from(r"C:\"));
+                    if let Err(error) = self.terminal.open(ui.ctx(), folder) {
+                        self.operation_notice = Some(trf("could_not_open_the_terminal", &[("error", format!("{}", error))]));
                     }
-                });
+                }
             });
         egui::ScrollArea::vertical().id_salt("places-scroll").drag_to_scroll(false).show(ui, |ui| {
+            let dragging_any = self.drag_reorder.is_some() || self.file_drag.is_some();
+            if compact {
+                // Daraltılmış sol panelde her kategori tek ikonla gösterilir; üzerine gelince içeriği sağda açılır.
+                let active_section = self.sidebar_hover_popup.as_ref().map(|popup| popup.section);
+                let width = ui.available_width();
+
+                let web_btn = icons::navigation(
+                    ui,
+                    Icon::Link,
+                    None,
+                    tr("web_bookmarks"),
+                    width,
+                    active_section == Some(SidebarHoverSection::WebBookmarks),
+                );
+                self.trigger_sidebar_hover(
+                    SidebarHoverSection::WebBookmarks,
+                    &web_btn,
+                    true,
+                    !self.web_bookmarks.is_empty(),
+                    dragging_any,
+                );
+
+                let fav_btn = icons::navigation(
+                    ui,
+                    Icon::Bookmark,
+                    None,
+                    tr("quick_access"),
+                    width,
+                    active_section == Some(SidebarHoverSection::QuickAccess),
+                );
+                self.trigger_sidebar_hover(
+                    SidebarHoverSection::QuickAccess,
+                    &fav_btn,
+                    true,
+                    !self.favorites.is_empty(),
+                    dragging_any,
+                );
+
+                let loc_btn = icons::navigation(
+                    ui,
+                    Icon::Computer,
+                    None,
+                    tr("locations"),
+                    width,
+                    active_section == Some(SidebarHoverSection::Locations)
+                        || self.tabs[self.active].active_pane().is_computer(),
+                );
+                self.trigger_sidebar_hover(
+                    SidebarHoverSection::Locations,
+                    &loc_btn,
+                    true,
+                    true,
+                    dragging_any,
+                );
+                if !dragging_any && (loc_btn.clicked() || loc_btn.middle_clicked()) {
+                    self.sidebar_hover_popup = None;
+                    self.visit_computer(loc_btn.middle_clicked());
+                }
+
+                let ftp_btn = icons::navigation(
+                    ui,
+                    Icon::Server,
+                    None,
+                    tr("ftp_servers"),
+                    width,
+                    active_section == Some(SidebarHoverSection::FtpServers)
+                        || self.tabs[self.active].active_pane().remote.is_some(),
+                );
+                self.trigger_sidebar_hover(
+                    SidebarHoverSection::FtpServers,
+                    &ftp_btn,
+                    true,
+                    true,
+                    dragging_any,
+                );
+                if !dragging_any && ftp_btn.clicked() && self.ftp_servers.is_empty() {
+                    self.sidebar_hover_popup = None;
+                    self.ftp_editor = Some(ftp::Editor::new(None));
+                }
+                return;
+            }
+
             self.web_bookmarks_sidebar(ui, compact);
             let current = self.tabs[self.active]
                 .active_pane()
@@ -1772,12 +2072,14 @@ impl Nfm {
             let mut open_split = None;
             let mut open_window = None;
             let mut open_ftp_tab: Option<(ftp::Profile, Option<String>)> = None;
-            let dragging_any = self.drag_reorder.is_some() || self.file_drag.is_some();
             let pointer_pos = ui.input(|input| input.pointer.interact_pos().or_else(|| input.pointer.hover_pos()));
             let (ctrl_mod, shift_mod) = ui.input(|input| (input.modifiers.ctrl, input.modifiers.shift));
 
             if !compact {
-                section_header(ui, tr("quick_access"), &mut self.display.favorites_collapsed);
+                let header = section_header(ui, tr("quick_access"), &mut self.display.favorites_collapsed);
+                let collapsed = self.display.favorites_collapsed;
+                let has_items = !self.favorites.is_empty();
+                self.trigger_sidebar_hover(SidebarHoverSection::QuickAccess, &header, collapsed, has_items, dragging_any);
             }
             if compact || !self.display.favorites_collapsed {
                 let dragging_fav = match self.drag_reorder {
@@ -1898,9 +2200,17 @@ impl Nfm {
 
             ui.add_space(10.0);
             if !compact {
-                section_header(ui, tr("locations"), &mut self.display.places_collapsed);
+                let header = section_header(ui, tr("locations"), &mut self.display.places_collapsed);
+                let collapsed = self.display.places_collapsed;
+                self.trigger_sidebar_hover(SidebarHoverSection::Locations, &header, collapsed, true, dragging_any);
             }
             if compact || !self.display.places_collapsed {
+                let label = tr("this_pc");
+                let response = icons::navigation(ui, Icon::Computer, (!compact).then_some(label), label,
+                    ui.available_width(), self.tabs[self.active].active_pane().is_computer());
+                if !dragging_any && (response.clicked() || response.middle_clicked()) {
+                    self.visit_computer(response.middle_clicked());
+                }
                 for (name, path) in &self.places {
                     let selected = current.as_ref() == Some(path);
                     let icon = if self.home.as_ref() == Some(path) { Icon::Home } else { Icon::Drive };
@@ -1953,12 +2263,33 @@ impl Nfm {
 
             ui.add_space(10.0);
             if !compact {
-                let (_, _, add_clicked) = ftp_header_row(ui, &mut self.display.ftp_collapsed);
+                let (header_rect, _, add_clicked) = ftp_header_row(ui, &mut self.display.ftp_collapsed);
                 if add_clicked {
                     self.ftp_editor = Some(ftp::Editor::new(None));
                 }
-            } else if icons::button(ui, Icon::Add, tr("add_ftp_server"), None, true, false).clicked() {
-                self.ftp_editor = Some(ftp::Editor::new(None));
+                let collapsed = self.display.ftp_collapsed;
+                let has_items = !self.ftp_servers.is_empty();
+                if !collapsed || !has_items {
+                    if self
+                        .sidebar_hover_popup
+                        .as_ref()
+                        .is_some_and(|popup| popup.section == SidebarHoverSection::FtpServers)
+                    {
+                        self.sidebar_hover_popup = None;
+                    }
+                } else if !dragging_any && ui.rect_contains_pointer(header_rect) {
+                    let existing_rect = self
+                        .sidebar_hover_popup
+                        .as_ref()
+                        .filter(|popup| popup.section == SidebarHoverSection::FtpServers)
+                        .map_or(Rect::NOTHING, |popup| popup.popup_rect);
+                    self.ftp_hover_popup = None;
+                    self.sidebar_hover_popup = Some(SidebarHoverPopup {
+                        section: SidebarHoverSection::FtpServers,
+                        trigger: header_rect,
+                        popup_rect: existing_rect,
+                    });
+                }
             }
             let mut connect = None;
             let mut remove = None;
@@ -2009,6 +2340,7 @@ impl Nfm {
                                 .as_ref()
                                 .filter(|popup| popup.server_name == profile.name)
                                 .map_or(Rect::NOTHING, |popup| popup.popup_rect);
+                            self.sidebar_hover_popup = None;
                             self.ftp_hover_popup = Some(FtpHoverPopup {
                                 server_name: profile.name.clone(),
                                 trigger: button.rect,
@@ -2242,6 +2574,293 @@ impl Nfm {
         }
     }
 
+    // Daraltılmış Hızlı Erişim, Konumlar veya Web Yer İmleri başlığının sağında liste açar.
+    fn show_sidebar_hover_popup(&mut self, ctx: &egui::Context, modal_open: bool) {
+        if modal_open || self.drag_reorder.is_some() || self.file_drag.is_some() {
+            self.sidebar_hover_popup = None;
+            return;
+        }
+        let Some(popup) = self.sidebar_hover_popup.as_ref() else { return };
+        let section = popup.section;
+        let compact = self.display.sidebar_collapsed;
+        let still_valid = match section {
+            SidebarHoverSection::QuickAccess => {
+                (compact || self.display.favorites_collapsed) && !self.favorites.is_empty()
+            }
+            SidebarHoverSection::Locations => compact || self.display.places_collapsed,
+            SidebarHoverSection::WebBookmarks => {
+                (compact || self.display.web_bookmarks_collapsed) && !self.web_bookmarks.is_empty()
+            }
+            SidebarHoverSection::FtpServers => {
+                compact || (self.display.ftp_collapsed && !self.ftp_servers.is_empty())
+            }
+        };
+        if !still_valid {
+            self.sidebar_hover_popup = None;
+            return;
+        }
+        let trigger = popup.trigger;
+        let previous_rect = popup.popup_rect;
+        if previous_rect != Rect::NOTHING {
+            let hover_pos = ctx.input(|input| input.pointer.hover_pos());
+            // Fare tetikleyici başlık, açılır liste ve aralarındaki köprü dışına çıkarsa kapatılır.
+            let bridge = Rect::from_min_max(
+                pos2(trigger.left(), trigger.top().min(previous_rect.top()) - 4.0),
+                pos2(
+                    previous_rect.right() + 2.0,
+                    trigger.bottom().max(previous_rect.bottom()) + 4.0,
+                ),
+            );
+            let inside = hover_pos.is_some_and(|point| {
+                trigger.expand(2.0).contains(point)
+                    || previous_rect.expand(4.0).contains(point)
+                    || bridge.contains(point)
+            });
+            if !inside {
+                self.sidebar_hover_popup = None;
+                return;
+            }
+        }
+
+        let screen = ctx.screen_rect();
+        let pos = pos2(
+            trigger.right() + 6.0,
+            trigger.top().clamp(8.0, (screen.bottom() - 160.0).max(8.0)),
+        );
+        let max_height = (screen.bottom() - pos.y - 24.0).max(120.0);
+
+        let mut open_local = None;
+        let mut open_tab = None;
+        let mut open_computer: Option<bool> = None;
+        let mut remove_favorite = None;
+        let mut open_web = None;
+        let mut open_web_tab = None;
+        let mut remove_web = None;
+        let mut open_ftp: Option<(ftp::Profile, Option<String>)> = None;
+        let mut open_ftp_tab: Option<(ftp::Profile, Option<String>)> = None;
+        let mut add_ftp = false;
+
+        let area = egui::Area::new(Id::new("sidebar-section-hover-popup"))
+            .kind(egui::UiKind::Menu)
+            .order(egui::Order::Foreground)
+            .fixed_pos(pos)
+            .show(ctx, |ui| {
+                ui.set_style(ctx.style());
+                egui::Frame::new().inner_margin(ui.spacing().menu_margin).show(ui, |ui| {
+                    glass::menu(ui, |ui| {
+                        ui.set_width(240.0);
+                        let heading = match section {
+                            SidebarHoverSection::QuickAccess => tr("quick_access"),
+                            SidebarHoverSection::Locations => tr("locations"),
+                            SidebarHoverSection::WebBookmarks => tr("web_bookmarks"),
+                            SidebarHoverSection::FtpServers => tr("ftp_servers"),
+                        };
+                        if section == SidebarHoverSection::FtpServers {
+                            ui.horizontal(|ui| {
+                                ui.colored_label(theme::muted(ui), heading);
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if icons::button(ui, Icon::Add, tr("add_ftp_server"), None, true, false).clicked() {
+                                        add_ftp = true;
+                                    }
+                                });
+                            });
+                        } else {
+                            ui.colored_label(theme::muted(ui), heading);
+                        }
+                        ui.separator();
+                        egui::ScrollArea::vertical()
+                            .id_salt(("sidebar-hover-scroll", section as u8))
+                            .max_height(max_height)
+                            .show(ui, |ui| match section {
+                                SidebarHoverSection::QuickAccess => {
+                                    for path in &self.favorites {
+                                        ui.push_id(path, |ui| {
+                                            ui.horizontal(|ui| {
+                                                let name = folder_name(path);
+                                                let tip = format!("{name}\n{}", path.display());
+                                                let item_width = (ui.available_width()
+                                                    - 28.0
+                                                    - ui.spacing().item_spacing.x)
+                                                    .max(1.0);
+                                                let resp = ui
+                                                    .allocate_ui_with_layout(
+                                                        vec2(item_width, 27.0),
+                                                        Layout::left_to_right(Align::Center),
+                                                        |ui| {
+                                                            icons::menu_item(ui, Icon::Bookmark, &name, "", true)
+                                                                .on_hover_text(tip)
+                                                        },
+                                                    )
+                                                    .inner;
+                                                if resp.middle_clicked() {
+                                                    open_tab = Some(path.clone());
+                                                } else if resp.clicked() {
+                                                    open_local = Some(path.clone());
+                                                }
+                                                if icons::button(
+                                                    ui,
+                                                    Icon::Delete,
+                                                    tr("remove_from_favorites"),
+                                                    None,
+                                                    true,
+                                                    false,
+                                                )
+                                                .clicked()
+                                                {
+                                                    remove_favorite = Some(path.clone());
+                                                }
+                                            });
+                                        });
+                                    }
+                                }
+                                SidebarHoverSection::Locations => {
+                                    let comp_label = tr("this_pc");
+                                    let comp_resp = icons::menu_item(ui, Icon::Computer, comp_label, "", true);
+                                    if comp_resp.middle_clicked() {
+                                        open_computer = Some(true);
+                                    } else if comp_resp.clicked() {
+                                        open_computer = Some(false);
+                                    }
+                                    for (name, path) in &self.places {
+                                        let icon = if self.home.as_ref() == Some(path) {
+                                            Icon::Home
+                                        } else {
+                                            Icon::Drive
+                                        };
+                                        let resp = icons::menu_item(ui, icon, name, "", true)
+                                            .on_hover_text(format!("{name}\n{}", path.display()));
+                                        if resp.middle_clicked() {
+                                            open_tab = Some(path.clone());
+                                        } else if resp.clicked() {
+                                            open_local = Some(path.clone());
+                                        }
+                                    }
+                                }
+                                SidebarHoverSection::WebBookmarks => {
+                                    for bookmark in &self.web_bookmarks {
+                                        ui.push_id(&bookmark.url, |ui| {
+                                            ui.horizontal(|ui| {
+                                                let item_width = (ui.available_width()
+                                                    - 28.0
+                                                    - ui.spacing().item_spacing.x)
+                                                    .max(1.0);
+                                                let resp = ui
+                                                    .allocate_ui_with_layout(
+                                                        vec2(item_width, 27.0),
+                                                        Layout::left_to_right(Align::Center),
+                                                        |ui| {
+                                                            icons::menu_item(
+                                                                ui,
+                                                                Icon::Bookmark,
+                                                                &bookmark.title,
+                                                                "",
+                                                                true,
+                                                            )
+                                                            .on_hover_text(&bookmark.url)
+                                                        },
+                                                    )
+                                                    .inner;
+                                                if resp.middle_clicked() {
+                                                    open_web_tab = Some(bookmark.url.clone());
+                                                } else if resp.clicked() {
+                                                    open_web = Some(bookmark.url.clone());
+                                                }
+                                                if icons::button(
+                                                    ui,
+                                                    Icon::Delete,
+                                                    tr("remove_web_bookmark"),
+                                                    None,
+                                                    true,
+                                                    false,
+                                                )
+                                                .clicked()
+                                                {
+                                                    remove_web = Some(bookmark.clone());
+                                                }
+                                            });
+                                        });
+                                    }
+                                }
+                                SidebarHoverSection::FtpServers => {
+                                    if self.ftp_servers.is_empty() {
+                                        if icons::menu_item(ui, Icon::Add, tr("add_ftp_server"), "", true).clicked() {
+                                            add_ftp = true;
+                                        }
+                                    } else {
+                                        for profile in &self.ftp_servers {
+                                            ui.push_id((&profile.name, "ftp-hover"), |ui| {
+                                                let resp = icons::menu_item(ui, Icon::Server, &profile.name, "", true)
+                                                    .on_hover_text(profile.endpoint());
+                                                if resp.middle_clicked() {
+                                                    open_ftp_tab = Some((profile.clone(), None));
+                                                } else if resp.clicked() {
+                                                    open_ftp = Some((profile.clone(), None));
+                                                }
+                                                for path in &profile.bookmarks {
+                                                    let label = format!("  {}", remote_bookmark_label(path));
+                                                    let bm = icons::menu_item(ui, Icon::Bookmark, &label, "", true)
+                                                        .on_hover_text(path);
+                                                    if bm.middle_clicked() {
+                                                        open_ftp_tab = Some((profile.clone(), Some(path.clone())));
+                                                    } else if bm.clicked() {
+                                                        open_ftp = Some((profile.clone(), Some(path.clone())));
+                                                    }
+                                                }
+                                            });
+                                        }
+                                    }
+                                }
+                            });
+                    });
+                });
+            });
+
+        if let Some(popup) = self.sidebar_hover_popup.as_mut() {
+            popup.popup_rect = area.response.rect;
+        }
+        if let Some(path) = remove_favorite {
+            self.update_favorite(&path, false);
+            ctx.request_repaint();
+        }
+        if let Some(bookmark) = remove_web {
+            self.toggle_web_bookmark(bookmark);
+            ctx.request_repaint();
+        }
+        if add_ftp {
+            self.sidebar_hover_popup = None;
+            self.ftp_editor = Some(ftp::Editor::new(None));
+            ctx.request_repaint();
+        } else if let Some((profile, path)) = open_ftp_tab {
+            self.sidebar_hover_popup = None;
+            self.open_ftp_in_new_tab(profile, path, ctx);
+            ctx.request_repaint();
+        } else if let Some((profile, path)) = open_ftp {
+            self.sidebar_hover_popup = None;
+            self.connect_ftp_path(profile, path, ctx);
+            ctx.request_repaint();
+        } else if let Some(new_tab) = open_computer {
+            self.sidebar_hover_popup = None;
+            self.visit_computer(new_tab);
+            ctx.request_repaint();
+        } else if let Some(path) = open_tab {
+            self.sidebar_hover_popup = None;
+            self.add_tab(Some(path));
+            ctx.request_repaint();
+        } else if let Some(path) = open_local {
+            self.sidebar_hover_popup = None;
+            self.visit_local(path);
+            ctx.request_repaint();
+        } else if let Some(url) = open_web_tab {
+            self.sidebar_hover_popup = None;
+            self.open_web_bookmark(url, true);
+            ctx.request_repaint();
+        } else if let Some(url) = open_web {
+            self.sidebar_hover_popup = None;
+            self.open_web_bookmark(url, false);
+            ctx.request_repaint();
+        }
+    }
+
     fn finish_drag_reorder(&mut self, ctx: &egui::Context) {
         if self.drag_reorder.is_none() || ctx.input(|input| input.pointer.primary_down()) {
             return;
@@ -2338,6 +2957,28 @@ impl Nfm {
             Command::Open => {
                 if let Some(index) = sole_index {
                     tab.open_entry(index, ctx);
+                }
+            }
+            Command::OpenWith { handler_name } => {
+                if let Some(entry) = selected {
+                    let target = entry.path.clone();
+                    if let Err(error) = open_with::invoke_handler(&target, &handler_name) {
+                        self.operation_notice = Some(trf(
+                            "could_not_open_file",
+                            &[("0", folder_name(&target)), ("error", error)],
+                        ));
+                    }
+                }
+            }
+            Command::OpenWithDialog => {
+                if let Some(entry) = selected {
+                    let target = entry.path.clone();
+                    if let Err(error) = open_with::open_with_dialog(&target) {
+                        self.operation_notice = Some(trf(
+                            "could_not_open_file",
+                            &[("0", folder_name(&target)), ("error", error)],
+                        ));
+                    }
                 }
             }
             Command::NewTab => {
@@ -2449,10 +3090,9 @@ impl Nfm {
                 }
             }
             Command::Properties => {
-                if let Some(entry) = selected
-                    && let Err(error) = file_ops::show_properties(self.window.get(), &entry.path)
-                {
-                    self.operation_notice = Some(trf("could_not_open_properties", &[("error", format!("{}", error))]));
+                let path = selected.map(|entry| entry.path.clone());
+                if let Some(path) = path {
+                    self.open_properties(ctx, path);
                 }
             }
             Command::FolderColor if !busy => {
@@ -2474,6 +3114,37 @@ impl Nfm {
                     match job {
                         Ok(job) => self.start_operation(job),
                         Err(error) => self.operation_notice = Some(trf("could_not_paste", &[("error", format!("{}", error))])),
+                    }
+                }
+            }
+            Command::PasteImage { inside } if !busy => {
+                let folder = if inside {
+                    selected.filter(|entry| entry.is_dir).map(|entry| entry.path.clone())
+                } else {
+                    path
+                };
+                if let Some(folder) = folder {
+                    match clipboard_center::read_clipboard_image_png(self.window.get()) {
+                        Ok((png, _, _)) => self.save_clipboard_image(ctx, folder, std::sync::Arc::new(png)),
+                        Err(error) => {
+                            self.operation_notice = Some(trf("could_not_paste", &[("error", error.to_string())]));
+                        }
+                    }
+                }
+            }
+            Command::PasteText { format, inside } if !busy => {
+                let folder = if inside {
+                    selected.filter(|entry| entry.is_dir).map(|entry| entry.path.clone())
+                } else {
+                    path
+                };
+                if let Some(folder) = folder {
+                    match clipboard_center::read_clipboard_text(self.window.get()) {
+                        Ok(text) if !text.is_empty() => self.save_clipboard_text(ctx, folder, text, format),
+                        Ok(_) => {}
+                        Err(error) => {
+                            self.operation_notice = Some(trf("could_not_paste", &[("error", error.to_string())]));
+                        }
                     }
                 }
             }
@@ -2503,13 +3174,124 @@ impl Nfm {
                     self.operation_notice = Some(trf("could_not_open_the_terminal", &[("error", format!("{}", error))]));
                 }
             }
-            Command::Sort(sort) => tab.browser.set_sort(sort),
+            Command::Sort(sort) => {
+                tab.browser.set_sort(sort);
+                tab.update_filter();
+                let current_folder = tab
+                    .browser
+                    .path()
+                    .or_else(|| tab.browser.loading())
+                    .map(Path::to_path_buf);
+                if let Some(folder) = current_folder {
+                    let mut sorts = self.folder_sorts.clone();
+                    sorts.set(&folder, sort);
+                    self.save_folder_sorts(sorts);
+                    // Aynı klasörü açık tutan diğer sekmelerdeki sıralamayı da eşzamanlı günceller.
+                    for tab in &mut self.tabs {
+                        if tab.browser.path().is_some_and(|p| same_path_ci(p, &folder)) {
+                            tab.browser.apply_sort_in_memory(sort);
+                            tab.update_filter();
+                        }
+                        if let Some(split) = &mut tab.split
+                            && split.secondary.browser.path().is_some_and(|p| same_path_ci(p, &folder))
+                        {
+                            split.secondary.browser.apply_sort_in_memory(sort);
+                            split.secondary.update_filter();
+                        }
+                    }
+                }
+            }
             _ => {}
         }
         ctx.request_repaint();
     }
 
+    fn open_properties(&mut self, ctx: &egui::Context, path: PathBuf) {
+        match properties::Properties::load(path) {
+            Ok(properties) => {
+                if self.properties.is_some() {
+                    ctx.send_viewport_cmd_to(properties::viewport_id(), egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd_to(properties::viewport_id(), egui::ViewportCommand::Focus);
+                }
+                self.properties = Some(properties);
+                ctx.request_repaint();
+            }
+            Err(error) => {
+                self.operation_notice = Some(trf("could_not_open_properties", &[("error", error.to_string())]));
+            }
+        }
+    }
+
+    fn show_properties(&mut self, ctx: &egui::Context) {
+        let Some(properties) = &mut self.properties else { return };
+        match properties.show(ctx, self.display.light_theme, self.window.get()) {
+            properties::Outcome::Open => {}
+            properties::Outcome::Closed => self.properties = None,
+            properties::Outcome::Changed(folder) => {
+                self.folder_previews.invalidate(&folder, false);
+                for tab in &mut self.tabs {
+                    tab.refresh_changed_all(std::slice::from_ref(&folder));
+                }
+                ctx.request_repaint();
+            }
+        }
+    }
+
+    // Panodaki görseli hedef klasöre kaydeder; aynı isimde dosya varsa çakışma uyarı modalı açar.
+    fn save_clipboard_image(&mut self, ctx: &egui::Context, folder: PathBuf, png: std::sync::Arc<Vec<u8>>) {
+        match clipboard_center::save_image_or_conflict(folder.clone(), png) {
+            Ok(Ok(file_name)) => {
+                self.refresh_folder_across_tabs(&folder);
+                self.operation_notice = Some(trf("clipboard_saved_file", &[("name", file_name)]));
+                ctx.request_repaint();
+            }
+            Ok(Err(dialog)) => {
+                self.paste_dialog = Some(dialog);
+                ctx.request_repaint();
+            }
+            Err(error) => {
+                self.operation_notice = Some(trf("could_not_paste", &[("error", error)]));
+            }
+        }
+    }
+
+    // Panodaki metni hedef klasöre kaydeder; biçim seçilmemişse veya çakışma varsa kaydetme modalı açar.
+    fn save_clipboard_text(
+        &mut self,
+        ctx: &egui::Context,
+        folder: PathBuf,
+        text: String,
+        format: Option<clipboard_center::TextExportFormat>,
+    ) {
+        match clipboard_center::save_text_or_prompt(folder.clone(), text, format) {
+            Ok(Ok(file_name)) => {
+                self.refresh_folder_across_tabs(&folder);
+                self.operation_notice = Some(trf("clipboard_saved_file", &[("name", file_name)]));
+                ctx.request_repaint();
+            }
+            Ok(Err(dialog)) => {
+                self.paste_dialog = Some(dialog);
+                ctx.request_repaint();
+            }
+            Err(error) => {
+                self.operation_notice = Some(trf("could_not_paste", &[("error", error)]));
+            }
+        }
+    }
+
+    fn refresh_folder_across_tabs(&mut self, folder: &Path) {
+        let changed = [folder.to_path_buf()];
+        self.folder_previews.invalidate(folder, false);
+        for tab in &mut self.tabs {
+            tab.refresh_changed_all(&changed);
+        }
+    }
+
     fn start_operation(&mut self, job: file_ops::Job) {
+        if self.operation.is_some() {
+            return;
+        }
+        self.completed_transfer = None;
         self.operation_notice = None;
         match file_ops::Pending::start(self.window.get(), job) {
             Ok(operation) => self.operation = Some(operation),
@@ -2582,13 +3364,20 @@ impl Nfm {
             }
             self.operation_notice = Some(match result {
                 Ok(true) => {
+                    if let Some(transfer) = operation.transfer {
+                        transfer.complete();
+                        self.completed_transfer = Some(transfer);
+                    }
                     if let Some(sequence) = operation.sequence {
                         file_ops::clear_cut(self.window.get(), sequence);
                     }
-                    if let Some((from, to)) = operation.renamed_path
-                        && let Some(colors) = self.folder_colors.after_rename(&from, &to)
-                    {
-                        self.save_folder_colors(colors);
+                    if let Some((from, to)) = operation.renamed_path {
+                        if let Some(colors) = self.folder_colors.after_rename(&from, &to) {
+                            self.save_folder_colors(colors);
+                        }
+                        if let Some(sorts) = self.folder_sorts.after_rename(&from, &to) {
+                            self.save_folder_sorts(sorts);
+                        }
                     }
                     trf("completed", &[("0", format!("{}", operation.label))])
                 }
@@ -2605,6 +3394,15 @@ impl Nfm {
             self.folder_colors = colors;
         }
     }
+
+    // Klasör bazlı sıralama ayarlarını diske kaydeder.
+    fn save_folder_sorts(&mut self, sorts: FolderSorts) {
+        if let Some(directory) = &self.settings && let Err(error) = sorts.save(directory) {
+            self.settings_error = Some(trf("could_not_save_folder_sorts", &[("error", format!("{}", error))]));
+        } else {
+            self.folder_sorts = sorts;
+        }
+    }
 }
 
 impl Tab {
@@ -2619,12 +3417,15 @@ impl Tab {
             web: None,
             archive: None,
             browser,
+            drives: computer::List::default(),
             address: AddressBar::default(),
             query: String::new(),
             filtered: None,
             show_hidden,
             selected: BTreeSet::new(),
             selection_anchor: None,
+            type_ahead: type_ahead::Prefix::default(),
+            reveal_selection: false,
             item_context: false,
             context_popup: glass::ContextPopup::default(),
             reset_scroll: true,
@@ -2647,11 +3448,17 @@ impl Tab {
         tab
     }
 
+    fn is_computer(&self) -> bool {
+        !self.picker && self.web.is_none() && self.remote.is_none() && self.archive.is_none()
+            && self.browser.is_computer()
+    }
+
     fn pane_icon(&self) -> Icon {
         if self.picker { Icon::Grid }
         else if self.web.is_some() { Icon::Link }
         else if self.remote.is_some() { Icon::Server }
         else if self.archive.is_some() { Icon::Archive }
+        else if self.is_computer() { Icon::Computer }
         else { Icon::Folder }
     }
 
@@ -2662,6 +3469,9 @@ impl Tab {
         if let Some(web) = &self.web { return web.title().into(); }
         if let Some(remote) = &self.remote { return remote.title(); }
         if let Some(archive) = &self.archive { return archive.title(); }
+        if self.is_computer() && self.browser.loading().is_none() {
+            return tr("this_pc").into();
+        }
         self.browser.path().or_else(|| self.browser.loading()).map(folder_name)
             .unwrap_or_else(|| tr("new_tab").into())
     }
@@ -2896,19 +3706,19 @@ impl Tab {
     #[cfg(test)]
     fn poll(&mut self) {
         let mut ignored = Vec::new();
-        self.poll_one(&mut ignored);
+        self.poll_one(&mut ignored, &FolderSorts::default());
     }
 
-    fn poll_all(&mut self) -> Vec<PendingShortcutAction> {
+    fn poll_all(&mut self, folder_sorts: &FolderSorts) -> Vec<PendingShortcutAction> {
         let mut actions = Vec::new();
-        self.poll_one(&mut actions);
+        self.poll_one(&mut actions, folder_sorts);
         if let Some(split) = &mut self.split {
-            split.secondary.poll_one(&mut actions);
+            split.secondary.poll_one(&mut actions, folder_sorts);
         }
         actions
     }
 
-    fn poll_one(&mut self, actions: &mut Vec<PendingShortcutAction>) {
+    fn poll_one(&mut self, actions: &mut Vec<PendingShortcutAction>, folder_sorts: &FolderSorts) {
         if let Some(remote) = &mut self.remote { remote.poll(); return; }
         if let Some(archive) = &mut self.archive {
             archive.poll(|extracted| {
@@ -2921,8 +3731,13 @@ impl Tab {
             return;
         }
         if self.browser.poll() {
-            if let Some(path) = self.browser.path() {
-                self.address.set_path(path);
+            if let Some(path) = self.browser.path().map(Path::to_path_buf) {
+                self.address.set_path(&path);
+                // Açılan klasöre ait kayıtlı sıralama ayarı varsa anında uygulanır.
+                let expected = folder_sorts.effective(&path);
+                self.browser.apply_sort_in_memory(expected);
+            } else if self.browser.is_computer() {
+                self.address.set_computer();
             }
             self.update_filter();
             self.message = None;
@@ -2950,6 +3765,8 @@ impl Tab {
     }
 
     fn update_filter(&mut self) {
+        self.type_ahead.clear();
+        self.reveal_selection = false;
         let query = self.query.trim().to_lowercase();
         self.filtered = (!query.is_empty() ||
             (!self.show_hidden && self.browser.entries().iter().any(|entry| entry.is_hidden)))
@@ -3052,12 +3869,62 @@ impl Tab {
         self.selection_anchor = Some(index);
     }
 
+    fn visible_position(&self, index: usize) -> Option<usize> {
+        self.filtered.as_ref().map_or(Some(index), |indices| indices.binary_search(&index).ok())
+    }
+
+    fn folder_keyboard(&mut self, ctx: &egui::Context) -> Option<Command> {
+        let blocked = self.web.is_some() || self.remote.is_some() || self.archive.is_some()
+            || self.picker || self.is_computer() || self.browser.loading().is_some() || self.rename.is_some()
+            || self.address.is_editing() || self.selection_box.is_some() || self.context_popup.is_open()
+            || ctx.memory(|memory| memory.has_focus(self.filter_id()) || memory.any_popup_open())
+            || ctx.output(|output| output.ime.is_some());
+        if blocked {
+            self.type_ahead.clear();
+            return None;
+        }
+        let count = self.visible_count();
+        let selected = self.single_selection().and_then(|index| self.visible_position(index));
+        let (time, text, reset) = ctx.input(|input| {
+            let reset = input.pointer.any_pressed() || input.key_pressed(Key::Escape)
+                || input.modifiers.ctrl || input.modifiers.alt || input.modifiers.mac_cmd;
+            let text = if reset { String::new() } else {
+                input.events.iter().filter_map(|event| match event {
+                    egui::Event::Text(text) => Some(text.as_str()),
+                    egui::Event::Ime(egui::ImeEvent::Commit(text)) => Some(text.as_str()),
+                    _ => None,
+                }).collect()
+            };
+            (input.time, text, reset)
+        });
+        if reset {
+            self.type_ahead.clear();
+        }
+        let entries = self.browser.entries();
+        let filtered = self.filtered.as_deref();
+        if let Some(position) = self.type_ahead.find(&text, time, count, selected, |position, prefix| {
+            let index = filtered.map_or(position, |indices| indices[position]);
+            entries[index].starts_with(prefix)
+        }) {
+            self.select(self.entry_index(position), egui::Modifiers::NONE);
+            self.reveal_selection = true;
+            ctx.request_repaint();
+        }
+        if self.single_selection().is_some()
+            && !ctx.wants_keyboard_input()
+            && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, Key::Enter))
+        {
+            return Some(Command::Open);
+        }
+        None
+    }
+
     fn filter_id(&self) -> Id {
         Id::new(("file-filter", self.id))
     }
 
     fn file_shortcut(&self, ctx: &egui::Context, paste: bool) -> Option<Command> {
-        if self.web.is_some() || self.archive.is_some() { return None; }
+        if self.web.is_some() || self.archive.is_some() || self.is_computer() { return None; }
         if let Some(remote) = &self.remote { return remote.transfer_shortcut(ctx, self.id, paste); }
         if self.rename.is_some()
             || self.address.is_editing()
@@ -3065,8 +3932,18 @@ impl Tab {
         {
             return None;
         }
-        if paste && (file_ops::can_paste() || file_ops::can_paste_remote()) {
-            return Some(Command::Paste { inside: false });
+        if paste && !ctx.wants_keyboard_input() {
+            if file_ops::can_paste() || file_ops::can_paste_remote() {
+                return Some(Command::Paste { inside: false });
+            }
+            if clipboard_center::can_paste_image() {
+                return Some(Command::PasteImage { inside: false });
+            }
+            if clipboard_center::can_paste_text() {
+                // Açılacak metin kaydetme modalındaki dosya adı kutusuna panodaki metnin yapışmasını önler.
+                ctx.input_mut(|input| input.events.retain(|e| !matches!(e, egui::Event::Paste(_))));
+                return Some(Command::PasteText { format: None, inside: false });
+            }
         }
         ctx.input_mut(|input| {
             let command = input.events.iter().find_map(|event| match event {
@@ -3088,6 +3965,21 @@ impl Tab {
                 }
             })
         })
+    }
+
+    fn visit_computer(&mut self) {
+        self.web = None;
+        self.remote = None;
+        self.archive = None;
+        self.picker = false;
+        self.address.cancel();
+        self.address.set_computer();
+        self.shortcut = None;
+        self.message = None;
+        self.query.clear();
+        self.browser.visit_computer();
+        self.drives.refresh();
+        self.update_filter();
     }
 
     fn visit(&mut self, path: PathBuf) {
@@ -3150,6 +4042,10 @@ impl Tab {
     }
 
     fn refresh(&mut self, previews: &mut FolderPreviews) {
+        if self.is_computer() {
+            self.drives.refresh();
+            return;
+        }
         if let Some(path) = self.browser.path() {
             previews.invalidate(path, true);
         }
@@ -3202,7 +4098,7 @@ impl Tab {
                 self.shortcut = None;
                 self.browser.forward();
             }
-            let has_parent = self.browser.path().and_then(Path::parent).is_some();
+            let has_parent = self.browser.can_go_up();
             if icons::button(ui, Icon::Up, tr("up"), Some(tr("alt_up_arrow")), has_parent, false).clicked()
                 || (has_parent && alt && key(Key::ArrowUp))
             {
@@ -3219,6 +4115,10 @@ impl Tab {
                 self.shortcut = None;
                 self.refresh(previews);
             }
+            if self.is_computer() && !self.address.is_computer() {
+                self.address.set_computer();
+                ui.ctx().request_repaint();
+            }
             let directory = self.browser.path();
             let saved = directory.is_some_and(|path| favorites.iter().any(|favorite| favorite == path));
             let (icon, tip) = if saved { (Icon::BookmarkSaved, tr("remove_from_quick_access")) }
@@ -3228,23 +4128,28 @@ impl Tab {
             }
             let available = ui.available_width();
             let search_width = (available * 0.30).clamp(165.0, 280.0);
-            let address_width = (available - search_width - ui.spacing().item_spacing.x).max(1.0);
+            let address_width = if self.is_computer() {
+                available.max(1.0)
+            } else {
+                (available - search_width - ui.spacing().item_spacing.x).max(1.0)
+            };
             let (_, address_rect) = ui.allocate_space(vec2(address_width, web::ADDRESS_HEIGHT));
             let mut address_ui = ui.new_child(egui::UiBuilder::new()
                 .id_salt("toolbar-address").max_rect(address_rect).layout(Layout::left_to_right(Align::Center)));
             address_ui.set_clip_rect(ui.clip_rect().intersect(address_rect));
-            if let Some(path) = self.address.show(&mut address_ui, self.id, self.browser.loading()) {
-                let path = if path.is_absolute() {
-                    path
-                } else if let Some(parent) = self.browser.path() {
-                    parent.join(&path)
-                } else {
-                    path
-                };
-                self.visit(path);
+            match self.address.show(&mut address_ui, self.id, self.browser.loading()) {
+                Some(Location::Computer) => self.visit_computer(),
+                Some(Location::Folder(path)) => {
+                    let path = match self.browser.path() {
+                        Some(parent) if !path.is_absolute() => parent.join(path),
+                        _ => path,
+                    };
+                    self.visit(path);
+                }
+                None => {}
             }
             let filter_id = self.filter_id();
-            if search::field(ui, filter_id, &mut self.query, search_width, !busy) {
+            if !self.is_computer() && search::field(ui, filter_id, &mut self.query, search_width, !busy) {
                 self.update_filter();
             }
         });
@@ -3265,6 +4170,15 @@ impl Tab {
         }
         if let Some(archive) = &mut self.archive {
             archive.files(ui, self.id, view, display, visuals, busy);
+            return None;
+        }
+        if self.is_computer() {
+            if let Some((path, new_tab)) = self.drives.show(ui, view, display, busy || file_drag.is_some()) {
+                if new_tab {
+                    return Some(Command::OpenPathInNewTab(path));
+                }
+                self.visit(path);
+            }
             return None;
         }
         let mut command = None;
@@ -3334,6 +4248,19 @@ impl Tab {
                 .drag_to_scroll(false);
             if std::mem::take(&mut self.reset_scroll) {
                 scroll = scroll.vertical_scroll_offset(0.0);
+            }
+            if std::mem::take(&mut self.reveal_selection)
+                && let Some(position) = self.single_selection().and_then(|index| self.visible_position(index))
+            {
+                let stride = height + item_spacing.y;
+                let row_top = (position / columns) as f32 * stride;
+                let scroll_id = ui.make_persistent_id(Id::new(("folder-items", self.id)));
+                let current = egui::scroll_area::State::load(ui.ctx(), scroll_id)
+                    .map_or(0.0, |state| state.offset.y);
+                if row_top < current || row_top + height > current + viewport.height() {
+                    let centered = (row_top - (viewport.height() - height) * 0.5).max(0.0);
+                    scroll = scroll.vertical_scroll_offset(centered);
+                }
             }
             if let Some(offset) = self.rename.as_mut().and_then(|rename| rename.scroll_offset.take()) {
                 scroll = scroll.vertical_scroll_offset(offset);
@@ -3531,6 +4458,9 @@ impl Tab {
         let selected_folder = selected_entry.is_some_and(|entry| entry.is_dir);
         let selected_shortcut = selected_entry.is_some_and(|entry| !entry.is_dir && shortcuts::is_shortcut(&entry.path));
         let selected_archive = selected_entry.is_some_and(|entry| !entry.is_dir && archive::is_archive(&entry.path));
+        let selected_file_path = selected_entry
+            .filter(|entry| !entry.is_dir)
+            .map(|entry| entry.path.as_path());
         if file_drag.is_none() {
             self.context_popup.show(&menu_response, |ui, submenus| {
                 file_menu::context(
@@ -3541,6 +4471,7 @@ impl Tab {
                     selected_folder,
                     selected_shortcut,
                     selected_archive,
+                    selected_file_path,
                     self.browser.path().is_some(),
                     self.browser.sort,
                     busy,
@@ -3633,7 +4564,11 @@ impl Tab {
                 ui.label(trf("reading_shortcut", &[("0", format!("{}", folder_name(&shortcut.0.path)))]));
             });
         } else {
-            let mut status = trf("items_3", &[("0", format!("{}", self.visible_count()))]);
+            let mut status = if self.is_computer() {
+                trf("drive_count", &[("count", computer::roots(computer::mask()).count().to_string())])
+            } else {
+                trf("items_3", &[("0", self.visible_count().to_string())])
+            };
             if !self.selected.is_empty() {
                 status.push_str(&trf("selected_2", &[("0", format!("{}", self.selected.len()))]));
             }
@@ -3691,12 +4626,12 @@ fn ftp_header_row(ui: &mut Ui, collapsed: &mut bool) -> (Rect, Rect, bool) {
 }
 
 // Sol panel bölüm başlıklarını açık/kapalı duruma göre ayrı vektör ikonlarla çizer.
-fn section_header(ui: &mut Ui, title: &str, collapsed: &mut bool) {
+fn section_header(ui: &mut Ui, title: &str, collapsed: &mut bool) -> Response {
     let icon = if *collapsed { Icon::ChevronRight } else { Icon::ChevronDown };
     let tip = if *collapsed { tr("expand_section") } else { tr("collapse_section") };
     let font = egui::FontId::proportional(13.0);
     let galley = ui.fonts(|fonts| fonts.layout_no_wrap(title.to_owned(), font, theme::muted(ui)));
-    let desired = vec2((18.0 + galley.size().x + 4.0).min(ui.available_width()), galley.size().y.max(18.0));
+    let desired = vec2(ui.available_width().max(18.0 + galley.size().x + 4.0), galley.size().y.max(20.0));
     let (rect, response) = ui.allocate_exact_size(desired, egui::Sense::click());
     let color = if response.hovered() {
         ui.visuals().text_color()
@@ -3713,6 +4648,7 @@ fn section_header(ui: &mut Ui, title: &str, collapsed: &mut bool) {
         *collapsed = !*collapsed;
         ui.ctx().request_repaint();
     }
+    response
 }
 
 fn tab_button(
@@ -4474,11 +5410,16 @@ impl Nfm {
     }
 
     fn handle_zoom_wheel(&mut self, ctx: &egui::Context) {
-        if !ctx.input(|input| input.modifiers.ctrl) {
+        let ctrl_down = ctx.input(|input| input.modifiers.ctrl && !input.modifiers.alt);
+        if !ctrl_down {
             self.zoom_wheel = 0.0;
             return;
         }
         let mut wheel_steps = 0_i32;
+        let mut had_mouse_wheel = false;
+        let mut zoom_steps = 0_i32;
+        let mut reset_zoom = false;
+        let typing = ctx.wants_keyboard_input();
         ctx.input_mut(|input| {
             let mut consumed = false;
             input.events.retain(|event| match event {
@@ -4486,7 +5427,8 @@ impl Nfm {
                     unit,
                     delta,
                     modifiers,
-                } if modifiers.ctrl && !modifiers.alt => {
+                } if (modifiers.ctrl || ctrl_down) && !modifiers.alt => {
+                    had_mouse_wheel = true;
                     match unit {
                         egui::MouseWheelUnit::Line | egui::MouseWheelUnit::Page => {
                             if delta.y.abs() > 0.0 {
@@ -4508,7 +5450,37 @@ impl Nfm {
                     consumed = true;
                     false
                 }
-                egui::Event::Zoom(_) => false,
+                // egui-winit 0.31 Ctrl + Fare Tekerleği olayını doğrudan Event::Zoom(factor) olarak iletir.
+                egui::Event::Zoom(factor) => {
+                    if *factor > 1.001 {
+                        zoom_steps += 1;
+                    } else if *factor < 0.999 {
+                        zoom_steps -= 1;
+                    }
+                    consumed = true;
+                    false
+                }
+                // Klavye kısayolları (Ctrl++ / Ctrl+= büyüt, Ctrl+- küçült, Ctrl+0 varsayılan boyut).
+                egui::Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } if !typing && (modifiers.ctrl || ctrl_down) && !modifiers.alt => match key {
+                    egui::Key::Plus | egui::Key::Equals => {
+                        wheel_steps += 1;
+                        false
+                    }
+                    egui::Key::Minus => {
+                        wheel_steps -= 1;
+                        false
+                    }
+                    egui::Key::Num0 => {
+                        reset_zoom = true;
+                        false
+                    }
+                    _ => true,
+                },
                 _ => true,
             });
             if consumed {
@@ -4516,7 +5488,10 @@ impl Nfm {
                 input.raw_scroll_delta = egui::Vec2::ZERO;
             }
         });
-        if wheel_steps != 0 {
+        if !had_mouse_wheel {
+            wheel_steps += zoom_steps;
+        }
+        if wheel_steps != 0 || reset_zoom {
             let pointer = ctx.input(|input| input.pointer.hover_pos().or_else(|| input.pointer.interact_pos()));
             let tab = &mut self.tabs[self.active];
             if let Some(split) = &mut tab.split {
@@ -4531,18 +5506,38 @@ impl Nfm {
                     ActivePane::Primary => tab,
                     ActivePane::Secondary => &mut *split.secondary,
                 };
+                if pane.web.is_some() {
+                    return;
+                }
                 let mut view = pane.effective_view(default_view);
                 let mut icon = pane.effective_icon_size(default_icon);
-                if display::step_zoom(&mut view, &mut icon, wheel_steps) {
+                let changed = if reset_zoom {
+                    let prev = icon;
+                    icon = display::DEFAULT_ICON;
+                    icon != prev
+                } else {
+                    display::step_zoom(&mut view, &mut icon, wheel_steps)
+                };
+                if changed {
                     pane.view = Some(view);
                     pane.icon_size = Some(icon);
                     pane.reset_scroll = true;
                     ctx.request_repaint();
                 }
             } else {
+                if tab.web.is_some() {
+                    return;
+                }
                 let mut view = tab.effective_view(self.view);
                 let mut icon = tab.effective_icon_size(self.display.icon_size);
-                if display::step_zoom(&mut view, &mut icon, wheel_steps) {
+                let changed = if reset_zoom {
+                    let prev = icon;
+                    icon = display::DEFAULT_ICON;
+                    icon != prev
+                } else {
+                    display::step_zoom(&mut view, &mut icon, wheel_steps)
+                };
+                if changed {
                     tab.view = Some(view);
                     tab.icon_size = Some(icon);
                     tab.reset_scroll = true;
@@ -4791,6 +5786,7 @@ impl Nfm {
             if header.toggle_picker {
                 split.active = pane_kind;
                 if pane.browser.path().is_some()
+                    || pane.browser.is_computer()
                     || pane.remote.is_some()
                     || pane.web.is_some()
                     || pane.archive.is_some()
@@ -4879,6 +5875,7 @@ impl Nfm {
             match action {
                 PickerAction::MergeTab(source_idx) => self.merge_tab_into_pane(source_idx, pane_kind),
                 PickerAction::Local(path) => self.visit_local(path),
+                PickerAction::Computer => self.visit_computer(false),
                 PickerAction::Ftp(profile, path) => self.connect_ftp_path(profile, path, ui.ctx()),
             }
         }
@@ -4887,6 +5884,7 @@ impl Nfm {
 }
 
 enum PickerAction {
+    Computer,
     MergeTab(usize),
     Local(PathBuf),
     Ftp(ftp::Profile, Option<String>),
@@ -4999,8 +5997,9 @@ fn pane_header(ui: &mut Ui, pane: &mut Tab, previews: &mut FolderPreviews, activ
             pane.browser.forward();
             result.selected = true;
         }
-        let can_up = pane.browser.path().and_then(Path::parent).is_some();
-        if mini_header_button(&mut nav_ui, Icon::Up, tr("up"), can_up, false).clicked() && can_up {
+        let can_up = pane.browser.can_go_up();
+        let up_clicked = mini_header_button(&mut nav_ui, Icon::Up, tr("up"), can_up, false).clicked();
+        if can_up && (up_clicked || (active && nav_ui.input_mut(|input| input.consume_key(egui::Modifiers::ALT, Key::ArrowUp)))) {
             pane.cancel_rename();
             pane.address.cancel();
             pane.shortcut = None;
@@ -5128,6 +6127,10 @@ fn show_split_picker(
 
             section_header(ui, tr("locations"), &mut sections.places_collapsed);
             if !sections.places_collapsed {
+                let label = tr("this_pc");
+                if icons::navigation(ui, Icon::Computer, Some(label), label, content_width, false).clicked() {
+                    action = Some(PickerAction::Computer);
+                }
                 for (name, path) in places {
                     let icon = if path.parent().is_some() { Icon::Home } else { Icon::Drive };
                     let tip = format!("{name}\n{}", path.display());
@@ -5205,7 +6208,11 @@ impl eframe::App for Nfm {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let close_requested = ctx.input(|input| input.viewport().close_requested());
         if close_requested && !self.allow_close {
-            if self.tabs.len() > 1 {
+            if self.operation.as_ref().is_some_and(|operation| operation.transfer.is_some()) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                ctx.send_viewport_cmd_to(transfer::viewport_id(), egui::ViewportCommand::Minimized(false));
+                ctx.send_viewport_cmd_to(transfer::viewport_id(), egui::ViewportCommand::Focus);
+            } else if self.tabs.len() > 1 {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 self.close_confirm = true;
                 self.remember_session_on_close = true;
@@ -5219,6 +6226,13 @@ impl eframe::App for Nfm {
             ftp::conflicts::close_all(ctx);
         }
         let native_scale = ctx.input(|input| input.viewport().native_pixels_per_point.unwrap_or(1.0));
+        let mask = computer::mask();
+        if self.drive_mask != mask {
+            self.drive_mask = mask;
+            self.places.truncate(usize::from(self.home.is_some()));
+            self.places.extend(computer::roots(mask).map(|(letter, path)| (format!("{letter}:"), path)));
+        }
+        ctx.request_repaint_after(Duration::from_secs(2));
         let previous_display = self.display.clone();
         self.window_corners.update(self.window.get(), native_scale, !previous_display.light_theme);
         let surfaces = theme::surfaces(previous_display.light_theme);
@@ -5231,6 +6245,7 @@ impl eframe::App for Nfm {
             || self.extract_dialog.is_some()
             || self.compress_dialog.is_some()
             || self.archive_password_dialog.is_some()
+            || self.paste_dialog.is_some()
             || self.close_confirm
             || self.restore_session_prompt.is_some()
             || remote_prompt || ftp::conflicts::is_open(ctx) || web::device_manager_open(ctx);
@@ -5250,6 +6265,7 @@ impl eframe::App for Nfm {
         self.poll_archive_op();
         self.poll_web_drop(ctx);
         self.details_pane.poll(ctx);
+        self.clipboard_center.poll(self.window.get(), usize::from(self.display.clipboard_history_limit));
         self.updates.poll(ctx);
         self.folder_previews.begin_frame();
         self.image_previews.begin_frame(ctx);
@@ -5258,7 +6274,7 @@ impl eframe::App for Nfm {
             if index != self.active {
                 tab.cancel_inactive_all();
             }
-            pending_actions.extend(tab.poll_all());
+            pending_actions.extend(tab.poll_all(&self.folder_sorts));
         }
         for action in pending_actions {
             match action {
@@ -5274,9 +6290,7 @@ impl eframe::App for Nfm {
             web.poll(ctx, split.secondary.id);
         }
         let caption = tab.tab_bar_title();
-        egui::TopBottomPanel::top("native-title").show_separator_line(false).frame(
-            egui::Frame::new().fill(surfaces.window)
-        ).show(ctx, |ui| chrome::title(ui, &caption));
+        chrome::title_bar(ctx, &caption, surfaces.window);
         egui::TopBottomPanel::bottom("status").show_separator_line(false).frame(
             panel_surface(surfaces.footer, egui::Margin::symmetric(16, 8), 10)
         ).show(ctx, |ui| {
@@ -5427,12 +6441,7 @@ impl eframe::App for Nfm {
                         self.operation_notice = Some(tr("path_copied_to_the_clipboard").into());
                     }
                     details_pane::DetailsAction::Properties(path) => {
-                        if let Err(error) = file_ops::show_properties(self.window.get(), &path) {
-                            self.operation_notice = Some(trf(
-                                "could_not_open_properties",
-                                &[("error", error.to_string())],
-                            ));
-                        }
+                        self.open_properties(ctx, path);
                     }
                     details_pane::DetailsAction::ClosePane => {
                         self.display.details_pane = false;
@@ -5463,9 +6472,17 @@ impl eframe::App for Nfm {
         self.show_drop_menu(ctx);
         ftp::conflicts::show(ctx);
         self.show_ftp_hover_popup(ctx, modal_open);
+        self.show_sidebar_hover_popup(ctx, modal_open);
+        let keyboard_command = if action.is_none() && !modal_open && !terminal_focused && !busy
+            && self.file_drag.is_none() && !editing_name && !glass::is_context_menu_open(ctx)
+        {
+            self.tabs[self.active].active_pane_mut().folder_keyboard(ctx)
+        } else {
+            None
+        };
         let paste = self.paste_pressed.replace(false);
         if !modal_open
-            && let Some(command) = action.or_else(|| {
+            && let Some(command) = action.or(keyboard_command).or_else(|| {
                 if editing_name || terminal_focused {
                     None
                 } else {
@@ -5474,6 +6491,59 @@ impl eframe::App for Nfm {
             })
         {
             self.file_command(ctx, command);
+        }
+        if let Some(dialog) = &mut self.paste_dialog {
+            match dialog.show(ctx) {
+                clipboard_center::PasteDialogOutcome::Pending => {}
+                clipboard_center::PasteDialogOutcome::Cancelled => self.paste_dialog = None,
+                clipboard_center::PasteDialogOutcome::Saved { folder, file_name } => {
+                    self.paste_dialog = None;
+                    self.refresh_folder_across_tabs(&folder);
+                    self.operation_notice = Some(trf("clipboard_saved_file", &[("name", file_name)]));
+                    ctx.request_repaint();
+                }
+            }
+        }
+        let active_local_folder = {
+            let pane = self.tabs[self.active].active_pane();
+            if pane.web.is_none() && pane.remote.is_none() && pane.archive.is_none() && !pane.is_computer() {
+                pane.browser.path().map(Path::to_path_buf)
+            } else {
+                None
+            }
+        };
+        if let Some(popup_action) = self.clipboard_center.show_popup(
+            ctx,
+            self.clipboard_button_rect,
+            active_local_folder.is_some() && !busy,
+            &mut self.display.clipboard_history_limit,
+            self.window.get(),
+        ) {
+            match popup_action {
+                clipboard_center::PopupAction::SaveImage { png } => {
+                    if let Some(folder) = active_local_folder {
+                        self.save_clipboard_image(ctx, folder, png);
+                    }
+                }
+                clipboard_center::PopupAction::SaveText { text, format } => {
+                    if let Some(folder) = active_local_folder {
+                        self.save_clipboard_text(ctx, folder, text, Some(format));
+                    }
+                }
+                clipboard_center::PopupAction::PastePaths { paths } => {
+                    if let Some(folder) = active_local_folder && !busy {
+                        self.start_operation(file_ops::Job::Transfer {
+                            paths,
+                            folder,
+                            cut: false,
+                            sequence: None,
+                        });
+                    }
+                }
+                clipboard_center::PopupAction::Notice(message) => {
+                    self.operation_notice = Some(message);
+                }
+            }
         }
         if let Some(prompt) = &mut self.file_prompt {
             match prompt.show(ctx) {
@@ -5542,11 +6612,36 @@ impl eframe::App for Nfm {
         }
         self.show_close_confirm_modal(ctx);
         self.show_restore_session_modal(ctx);
+        let closing = self.allow_close && close_requested;
+        if closing && self.settings_open {
+            self.settings_open = false;
+            self.settings_window_pos = None;
+            ctx.send_viewport_cmd_to(display::settings_viewport_id(), egui::ViewportCommand::Close);
+        } else {
+            self.show_settings_window(ctx);
+        }
+        if self.completed_transfer.as_ref().is_some_and(|transfer| transfer.expired()) {
+            self.completed_transfer = None;
+        }
+        let transfer = self.operation.as_ref().and_then(|operation| operation.transfer.as_deref())
+            .or(self.completed_transfer.as_deref());
+        if !closing && let Some(transfer) = transfer {
+            transfer.show(ctx, self.display.light_theme);
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
+        if !closing {
+            self.show_properties(ctx);
+        }
+        // Yeni açılan ek pencereler (Ayarlar, Özellikler, İşlem) ilk karede yuvarlatılmış köşe alsın.
+        self.window_corners.update(self.window.get(), native_scale, !self.display.light_theme);
         if previous_view != self.view {
             for tab in &mut self.tabs {
                 tab.reset_scroll_all();
             }
             ctx.request_repaint();
+            if self.settings_open {
+                ctx.request_repaint_of(display::settings_viewport_id());
+            }
             if let Some(directory) = &self.settings
                 && let Err(error) = self.view.save(&directory.join("view.txt"))
             {
@@ -5560,10 +6655,20 @@ impl eframe::App for Nfm {
                 if self.home.is_some() && let Some((name, _)) = self.places.first_mut() {
                     *name = tr("home_folder").to_owned();
                 }
+                if self.settings_open {
+                    let settings_id = display::settings_viewport_id();
+                    ctx.send_viewport_cmd_to(
+                        settings_id,
+                        egui::ViewportCommand::Title(display::settings_window_title()),
+                    );
+                }
                 ctx.request_repaint();
             }
             if previous_display.light_theme != self.display.light_theme {
                 theme::apply(ctx, self.display.light_theme);
+            }
+            if self.settings_open {
+                ctx.request_repaint_of(display::settings_viewport_id());
             }
             for tab in &mut self.tabs {
                 tab.set_show_hidden_all(self.display.show_hidden);
@@ -5581,7 +6686,6 @@ impl eframe::App for Nfm {
         if self.file_drag.is_some() || self.scheduled_web_drop.is_some() {
             ctx.request_repaint_after(Duration::from_millis(16));
         }
-        let closing = self.allow_close && close_requested;
         let tab = &self.tabs[self.active];
         let context_open = |pane: &Tab| {
             pane.context_popup.is_open()
@@ -5596,7 +6700,9 @@ impl eframe::App for Nfm {
         let web_visible = !device_manager_was_open && !pane_menu && !closing && !modal_open && self.file_prompt.is_none()
             && self.color_dialog.is_none() && self.ftp_editor.is_none() && self.drop_menu.is_none()
             && self.extract_dialog.is_none() && self.compress_dialog.is_none() && self.archive_password_dialog.is_none()
+            && self.paste_dialog.is_none() && !self.clipboard_center.is_open()
             && self.drag_reorder.is_none() && self.ftp_hover_popup.is_none()
+            && self.sidebar_hover_popup.is_none()
             && !glass::is_context_menu_open(ctx)
             && !ctx.memory(|memory| memory.any_popup_open());
         for (index, tab) in self.tabs.iter_mut().enumerate() {
@@ -5622,6 +6728,7 @@ impl eframe::App for Nfm {
             self.save_session();
         }
         self.details_pane.on_exit();
+        self.clipboard_center.on_exit();
         for tab in &mut self.tabs {
             tab.web = None;
             if let Some(split) = &mut tab.split {
@@ -5796,6 +6903,9 @@ fn spawn_new_window(path: Option<&Path>) -> io::Result<()> {
 }
 
 fn main() -> eframe::Result {
+    if env::args_os().nth(1).is_some_and(|arg| arg == folder_default::RESTORE_ON_UNINSTALL) {
+        std::process::exit(i32::from(folder_default::uninstall().is_err()));
+    }
     let window = Rc::new(Cell::new(0));
     let paste_pressed = Rc::new(Cell::new(false));
     let hook_window = Rc::clone(&window);
@@ -6376,6 +7486,7 @@ mod file_panel_tests {
         tab.browser.set_sort(browser::Sort {
             field: browser::SortField::Size,
             descending: true,
+            folders_first: true,
         });
 
         secondary.view = Some(View::Grid);
@@ -6383,6 +7494,7 @@ mod file_panel_tests {
         secondary.browser.set_sort(browser::Sort {
             field: browser::SortField::Modified,
             descending: false,
+            folders_first: false,
         });
 
         tab.open_split_with(secondary);

@@ -146,7 +146,17 @@ mod tests {
                 if !path.extension().is_some_and(|ext| ext == "rs" || ext == "py") { continue; }
                 let source = fs::read_to_string(&path).unwrap();
                 for marker in ["tr(\"", "trf(\"", "i18n::text(\"", "i18n::interpolate(\"", "message_text(\""] {
-                    for rest in source.split(marker).skip(1) {
+                    for (idx, _) in source.match_indices(marker) {
+                        // push_str("...") gibi başka tanımlayıcıların sonundaki eşleşmeleri atla
+                        if idx > 0
+                            && source[..idx]
+                                .chars()
+                                .next_back()
+                                .is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+                        {
+                            continue;
+                        }
+                        let rest = &source[idx + marker.len()..];
                         let key = rest.split('"').next().unwrap();
                         assert!(catalog(false).contains_key(key), "{}: missing key {key}", path.display());
                     }

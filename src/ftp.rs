@@ -1238,10 +1238,7 @@ impl RemoteLayout {
                 false,
             );
             if response.on_hover_text(title).clicked() {
-                action = Some(Sort {
-                    field,
-                    descending: field == sort.field && !sort.descending,
-                });
+                action = Some(sort.toggle_column(field));
             }
             left += width;
         }
@@ -1403,9 +1400,11 @@ fn first_visible_segment(ui: &Ui, segments: &[&str]) -> usize {
 
 fn sort_entries(entries: &mut [Entry], sort: Sort) {
     entries.sort_by(|left, right| {
-        let group = right.directory.cmp(&left.directory);
-        if group != Ordering::Equal {
-            return group;
+        if sort.folders_first {
+            let group = right.directory.cmp(&left.directory);
+            if group != Ordering::Equal {
+                return group;
+            }
         }
         let order = match sort.field {
             SortField::Name => compare_name(left, right),
@@ -1615,16 +1614,28 @@ mod tests {
             Entry { name: "a.md".into(), directory: false, size: Some(300), modified: Some("20260201120000".into()) },
             Entry { name: "Alfa".into(), directory: true, size: None, modified: None },
         ];
-        sort_entries(&mut items, Sort { field: SortField::Name, descending: false });
+        sort_entries(&mut items, Sort { field: SortField::Name, descending: false, folders_first: true });
         assert_eq!(
             items.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(),
             ["Alfa", "Zeta", "a.md", "b.txt"]
         );
 
-        sort_entries(&mut items, Sort { field: SortField::Size, descending: true });
+        sort_entries(&mut items, Sort { field: SortField::Size, descending: true, folders_first: true });
         assert_eq!(
             items.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(),
             ["Zeta", "Alfa", "a.md", "b.txt"]
+        );
+
+        // Klasörleri üstte tut kapatıldığında dosyalar ve klasörler tarihe göre birlikte sıralanır.
+        let mut dated = vec![
+            Entry { name: "eski_klasor".into(), directory: true, size: None, modified: Some("20260101000000".into()) },
+            Entry { name: "yeni_dosya.txt".into(), directory: false, size: Some(10), modified: Some("20260301000000".into()) },
+            Entry { name: "orta_klasor".into(), directory: true, size: None, modified: Some("20260201000000".into()) },
+        ];
+        sort_entries(&mut dated, Sort { field: SortField::Modified, descending: true, folders_first: false });
+        assert_eq!(
+            dated.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(),
+            ["yeni_dosya.txt", "orta_klasor", "eski_klasor"]
         );
     }
 }

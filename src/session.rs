@@ -24,6 +24,7 @@ pub enum SavedActivePane {
 // Tek bir sekme bölmesinin kaydedilmiş konumunu veya sayfasını temsil eder.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SavedPane {
+    Computer,
     Local {
         path: PathBuf,
     },
@@ -69,6 +70,7 @@ impl SavedPane {
     // Oturum geri yükleme penceresinde bölme için okunabilir kısa etiket üretir.
     pub fn display_label(&self) -> String {
         match self {
+            Self::Computer => crate::i18n::text("this_pc").into(),
             Self::Local { path } => crate::folder_name(path),
             Self::Web { url, title } => {
                 if title.trim().is_empty() {

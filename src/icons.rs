@@ -21,6 +21,7 @@ pub enum Icon {
     DockRight,
     Home,
     Drive,
+    Computer,
     Server,
     Open,
     Tab,
@@ -29,6 +30,7 @@ pub enum Icon {
     Copy,
     Link,
     Paste,
+    Clipboard,
     Rename,
     Delete,
     Info,
@@ -254,7 +256,7 @@ fn source(icon: Icon) -> &'static str {
         Icon::DockBottom => include_str!("../assets/lucide/panel-bottom.svg"),
         Icon::DockRight => include_str!("../assets/lucide/panel-right.svg"),
         Icon::Home => include_str!("../assets/lucide/house.svg"),
-        Icon::Drive => include_str!("../assets/lucide/hard-drive.svg"),
+        Icon::Drive | Icon::Computer => include_str!("../assets/lucide/hard-drive.svg"),
         Icon::Server => include_str!("../assets/lucide/server.svg"),
         Icon::Open => include_str!("../assets/lucide/external-link.svg"),
         Icon::Tab => include_str!("../assets/lucide/square-plus.svg"),
@@ -263,6 +265,7 @@ fn source(icon: Icon) -> &'static str {
         Icon::Copy => include_str!("../assets/lucide/copy.svg"),
         Icon::Link => include_str!("../assets/lucide/link.svg"),
         Icon::Paste => include_str!("../assets/lucide/clipboard-paste.svg"),
+        Icon::Clipboard => include_str!("../assets/lucide/clipboard-list.svg"),
         Icon::Rename => include_str!("../assets/lucide/pencil.svg"),
         Icon::Delete => include_str!("../assets/lucide/trash-2.svg"),
         Icon::Info => include_str!("../assets/lucide/info.svg"),
@@ -306,6 +309,15 @@ pub fn popup_button(
 }
 
 pub fn paint(painter: &Painter, center: Pos2, icon: Icon, size: f32, color: Color32) {
+    if icon == Icon::Computer {
+        let screen = Rect::from_center_size(center - vec2(0.0, size * 0.09), vec2(size * 0.86, size * 0.61));
+        let stroke = eframe::egui::Stroke::new((size * 0.08).max(1.0), color);
+        painter.rect_stroke(screen, 2, stroke, eframe::egui::StrokeKind::Inside);
+        let stand = center.y + size * 0.39;
+        painter.line_segment([screen.center_bottom(), pos2(center.x, stand)], stroke);
+        painter.line_segment([pos2(center.x - size * 0.22, stand), pos2(center.x + size * 0.22, stand)], stroke);
+        return;
+    }
     let ctx = painter.ctx();
     let key = Id::new(("lucide-texture", icon));
     let cached = ctx.data(|data| data.get_temp::<TextureHandle>(key));

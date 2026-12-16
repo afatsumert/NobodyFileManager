@@ -1,4 +1,5 @@
 use crate::i18n::{text as tr, interpolate as trf};
+use serde::{Deserialize, Serialize};
 use std::{
     fs, io,
     os::windows::fs::{FileTypeExt, MetadataExt},
@@ -13,7 +14,7 @@ use std::{
 };
 use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_HIDDEN;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SortField {
     #[default]
     Name,
@@ -23,10 +24,61 @@ pub enum SortField {
     Created,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+fn default_folders_first() -> bool {
+    true
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Sort {
     pub field: SortField,
+    #[serde(default)]
     pub descending: bool,
+    // Açıkken klasörler daima üstte gruplanır; kapalıyken klasörler dosyalarla birlikte sıralanır.
+    #[serde(default = "default_folders_first")]
+    pub folders_first: bool,
+}
+
+impl Default for Sort {
+    fn default() -> Self {
+        Self {
+            field: SortField::Name,
+            descending: false,
+            folders_first: true,
+        }
+    }
+}
+
+impl Sort {
+    // Sıralama alanı değiştirildiğinde tarih sıralamalarında klasörleri dosyalarla birlikte ele alır.
+    pub fn with_field(self, field: SortField) -> Self {
+        let folders_first = if field != self.field
+            && matches!(field, SortField::Modified | SortField::Created)
+        {
+            false
+        } else {
+            self.folders_first
+        };
+        Self {
+            field,
+            descending: self.descending,
+            folders_first,
+        }
+    }
+
+    // Ayrıntılar görünümünde sütun başlığına tıklandığında yönü veya alanı günceller.
+    pub fn toggle_column(self, field: SortField) -> Self {
+        if field == self.field {
+            Self {
+                descending: !self.descending,
+                ..self
+            }
+        } else {
+            Self {
+                descending: false,
+                ..self.with_field(field)
+            }
+        }
+    }
 }
 
 pub struct Entry {
@@ -66,6 +118,11 @@ impl Entry {
             modified,
             created: modified,
         }
+    }
+
+    pub fn starts_with(&self, prefix: &str) -> bool {
+        self.sort_name.starts_with(prefix)
+            || (self.name.contains(['İ', 'ı']) && crate::type_ahead::fold(&self.name).starts_with(prefix))
     }
 
     pub fn matches(&self, query: &str) -> bool {
@@ -109,11 +166,24 @@ impl Drop for Pending {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Location {
+    Folder(PathBuf),
+    Computer,
+}
+
+pub fn is_drive_path(path: &Path) -> bool {
+    use std::path::{Component, Prefix};
+    path.is_absolute() && matches!(path.components().next(),
+        Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
+}
+
 #[derive(Default)]
 pub struct Browser {
     folder: Option<Folder>,
     pending: Option<Pending>,
-    history: Vec<PathBuf>,
+    history: Vec<Location>,
+    location_changed: bool,
     position: usize,
     pub error: Option<String>,
     pub sort: Sort,
@@ -160,10 +230,44 @@ impl Browser {
         }
     }
 
+    pub fn is_computer(&self) -> bool {
+        matches!(self.history.get(self.position), Some(Location::Computer))
+    }
+
+    pub fn visit_computer(&mut self) {
+        self.show_computer(Navigation::Visit);
+    }
+
+    pub fn can_go_up(&self) -> bool {
+        self.path().is_some_and(|path| path.parent().is_some() || is_drive_path(path))
+    }
+
     pub fn up(&mut self) {
-        if let Some(parent) = self.path().and_then(Path::parent) {
-            self.visit(parent.to_path_buf());
+        if let Some(path) = self.path() {
+            if let Some(parent) = path.parent() {
+                self.visit(parent.to_path_buf());
+            } else if is_drive_path(path) {
+                self.visit_computer();
+            }
         }
+    }
+
+    fn show_computer(&mut self, navigation: Navigation) {
+        if matches!(navigation, Navigation::Visit) && !self.is_computer() {
+            self.record_visit(Location::Computer);
+        } else if let Navigation::History(position) = navigation {
+            self.position = position;
+        }
+        self.folder = None;
+        self.pending = None;
+        self.error = None;
+        self.location_changed = true;
+    }
+
+    fn record_visit(&mut self, location: Location) {
+        self.history.truncate(self.position + 1);
+        self.history.push(location);
+        self.position = self.history.len() - 1;
     }
 
     pub fn refresh(&mut self) {
@@ -175,8 +279,20 @@ impl Browser {
     pub fn set_sort(&mut self, sort: Sort) {
         if self.sort != sort {
             self.sort = sort;
-            if self.pending.is_none() {
+            if let Some(folder) = &mut self.folder {
+                sort_entries(&mut folder.entries, sort);
+            } else if self.pending.is_none() {
                 self.refresh();
+            }
+        }
+    }
+
+    // Klasör değiştirildiğinde diskten yeniden okumadan kayıtlı sıralamayı anında uygular.
+    pub fn apply_sort_in_memory(&mut self, sort: Sort) {
+        if self.sort != sort {
+            self.sort = sort;
+            if let Some(folder) = &mut self.folder {
+                sort_entries(&mut folder.entries, sort);
             }
         }
     }
@@ -192,7 +308,11 @@ impl Browser {
     }
 
     fn go_to_history(&mut self, position: usize) {
-        self.start(self.history[position].clone(), Navigation::History(position));
+        let navigation = Navigation::History(position);
+        match self.history[position].clone() {
+            Location::Folder(path) => self.start(path, navigation),
+            Location::Computer => self.show_computer(navigation),
+        }
     }
 
     fn start(&mut self, path: PathBuf, navigation: Navigation) {
@@ -226,8 +346,9 @@ impl Browser {
 
     // Returns true when a complete folder has replaced the previous folder.
     pub fn poll(&mut self) -> bool {
+        let location_changed = std::mem::take(&mut self.location_changed);
         let Some(pending) = &self.pending else {
-            return false;
+            return location_changed;
         };
         let result = match pending.result.try_recv() {
             Ok(result) => result,
@@ -241,9 +362,7 @@ impl Browser {
             Ok(folder) => {
                 match navigation {
                     Navigation::Visit if self.path() != Some(&folder.path) => {
-                        self.history.truncate(self.position + 1);
-                        self.history.push(folder.path.clone());
-                        self.position = self.history.len() - 1;
+                        self.record_visit(Location::Folder(folder.path.clone()));
                     }
                     Navigation::History(position) => self.position = position,
                     _ => {}
@@ -287,7 +406,7 @@ fn read_folder(path: &Path, cancelled: &AtomicBool, sort: Sort) -> io::Result<Fo
         let metadata = item.metadata().ok();
         let is_hidden = metadata.as_ref()
             .is_some_and(|metadata| metadata.file_attributes() & FILE_ATTRIBUTE_HIDDEN != 0);
-        let extension = if sort.field == SortField::Type && !is_dir {
+        let extension = if !is_dir {
             path.extension().unwrap_or_default().to_string_lossy().to_lowercase()
         } else {
             String::new()
@@ -309,18 +428,24 @@ fn read_folder(path: &Path, cancelled: &AtomicBool, sort: Sort) -> io::Result<Fo
     Ok(Folder { path, entries, skipped })
 }
 
-// Dosya listesini klasörler üstte olacak şekilde seçilen alana göre sıralar.
+// Dosya listesini klasör önceliği seçeneğine göre seçilen alana göre sıralar.
 pub fn sort_entries(entries: &mut [Entry], sort: Sort) {
     entries.sort_unstable_by(|left, right| {
-        right.is_dir.cmp(&left.is_dir).then_with(|| {
+        let group = if sort.folders_first {
+            right.is_dir.cmp(&left.is_dir)
+        } else {
+            std::cmp::Ordering::Equal
+        };
+        group.then_with(|| {
             let order = match sort.field {
                 SortField::Name => left.sort_name.cmp(&right.sort_name),
                 SortField::Type => left.extension.cmp(&right.extension),
                 SortField::Size => left.size.cmp(&right.size),
                 SortField::Modified => left.modified.cmp(&right.modified),
                 SortField::Created => left.created.cmp(&right.created),
-            }.then_with(|| left.sort_name.cmp(&right.sort_name))
-                .then_with(|| left.name.cmp(&right.name));
+            }
+            .then_with(|| left.sort_name.cmp(&right.sort_name))
+            .then_with(|| left.name.cmp(&right.name));
             if sort.descending { order.reverse() } else { order }
         })
     });
@@ -329,6 +454,29 @@ pub fn sort_entries(entries: &mut [Entry], sort: Sort) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drive_root_opens_computer_and_computer_has_history() {
+        let path = PathBuf::from(r"C:\");
+        assert!(is_drive_path(&path));
+        assert!(!is_drive_path(Path::new(r"\\server\share\")));
+        let mut browser = Browser {
+            folder: Some(Folder { path: path.clone(), entries: Vec::new(), skipped: 0 }),
+            history: vec![Location::Folder(path), Location::Computer],
+            position: 0,
+            ..Browser::default()
+        };
+        assert!(browser.can_go_up());
+        browser.up();
+        assert!(browser.is_computer());
+        assert!(browser.can_go_back());
+        assert!(!browser.can_go_up());
+        assert!(browser.path().is_none());
+        assert!(browser.poll());
+        browser.visit_computer();
+        assert_eq!(browser.history.len(), 2);
+    }
+
     use std::time::{Duration, Instant};
 
     fn finish(browser: &mut Browser) {
@@ -391,9 +539,36 @@ mod tests {
         fs::write(folder.path().join("large.txt"), b"1234").unwrap();
         let mut browser = Browser::default();
         browser.visit(folder.path().into());
-        browser.set_sort(Sort { field: SortField::Size, descending: true });
+        browser.set_sort(Sort {
+            field: SortField::Size,
+            descending: true,
+            folders_first: true,
+        });
         finish(&mut browser);
         let names: Vec<_> = browser.entries().iter().map(|entry| entry.name.as_str()).collect();
         assert_eq!(names, ["folder", "large.txt", "small.txt"]);
+    }
+
+    #[test]
+    fn modified_sort_mixes_folders_and_files_when_folders_first_is_disabled() {
+        let base = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let mut entries = vec![
+            Entry::virtual_entry("eski_klasor".into(), PathBuf::from("eski_klasor"), true, None, Some(base)),
+            Entry::virtual_entry("yeni_dosya.txt".into(), PathBuf::from("yeni_dosya.txt"), false, Some(10), Some(base + Duration::from_secs(300))),
+            Entry::virtual_entry("orta_klasor".into(), PathBuf::from("orta_klasor"), true, None, Some(base + Duration::from_secs(200))),
+            Entry::virtual_entry("ilk_dosya.txt".into(), PathBuf::from("ilk_dosya.txt"), false, Some(5), Some(base + Duration::from_secs(100))),
+        ];
+
+        // Değiştirme tarihine geçildiğinde varsayılan olarak klasörler dosyalarla birlikte sıralanır.
+        let mixed = Sort::default().with_field(SortField::Modified);
+        assert!(!mixed.folders_first);
+        sort_entries(&mut entries, Sort { descending: true, ..mixed });
+        let names: Vec<_> = entries.iter().map(|entry| entry.name.as_str()).collect();
+        assert_eq!(names, ["yeni_dosya.txt", "orta_klasor", "ilk_dosya.txt", "eski_klasor"]);
+
+        // Kullanıcı "Klasörleri üstte tut" seçeneğini açarsa klasörler yeniden en üste alınır.
+        sort_entries(&mut entries, Sort { field: SortField::Modified, descending: true, folders_first: true });
+        let grouped: Vec<_> = entries.iter().map(|entry| entry.name.as_str()).collect();
+        assert_eq!(grouped, ["orta_klasor", "eski_klasor", "yeni_dosya.txt", "ilk_dosya.txt"]);
     }
 }

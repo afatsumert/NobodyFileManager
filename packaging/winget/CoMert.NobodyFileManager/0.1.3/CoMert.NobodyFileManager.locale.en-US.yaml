@@ -1,0 +1,30 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.9.0.schema.json
+PackageIdentifier: CoMert.NobodyFileManager
+PackageVersion: 0.1.3
+PackageLocale: en-US
+Publisher: CoMert
+PublisherUrl: https://github.com/afatsumert/NobodyFileManager
+PublisherSupportUrl: https://github.com/afatsumert/NobodyFileManager/issues
+PackageName: NobodyFileManager
+PackageUrl: https://github.com/afatsumert/NobodyFileManager
+License: MIT
+LicenseUrl: https://github.com/afatsumert/NobodyFileManager/blob/main/LICENSE
+ShortDescription: Fast, modern Windows file manager built with Rust featuring split panes, FTP/FTPS, built-in archive browsing, details/3D preview pane, WebView2 tabs, and an embedded PowerShell terminal.
+Description: |-
+  NobodyFileManager (NFM) is a lightweight, open-source Windows Explorer alternative written in Rust with eframe/egui.
+  It combines multi-tab local browsing, horizontal and vertical split panes, built-in ZIP/RAR/7z archive browsing, a rich preview pane (images, PDF, audio, video, and offline 3D model viewer), FTP/FTPS client, WebView2 browser tabs with direct local/FTP drag-to-web upload, and an integrated PowerShell terminal in one window.
+Moniker: nfm
+Tags:
+- file-manager
+- explorer-alternative
+- windows
+- rust
+- ftp
+- ftps
+- archive
+- webview2
+- split-view
+- open-source
+ReleaseNotesUrl: https://github.com/afatsumert/NobodyFileManager/releases/tag/v0.1.3
+ManifestType: defaultLocale
+ManifestVersion: 1.9.0

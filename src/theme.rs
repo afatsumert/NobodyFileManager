@@ -58,6 +58,10 @@ pub fn gray(ui: &Ui, dark: u8, light: u8) -> Color32 {
 
 pub fn muted(ui: &Ui) -> Color32 { gray(ui, 169, 93) }
 
+pub fn accent(dark: bool) -> Color32 {
+    if dark { Color32::from_rgb(74, 138, 198) } else { Color32::from_rgb(42, 108, 174) }
+}
+
 // Tema değiştirme anahtarını düğmenin kendi içindeki Güneş/Ay ikonu ile çizer.
 pub fn theme_toggle(ui: &mut Ui, light_theme: &mut bool) {
     let tip = if *light_theme { tr("switch_to_dark_theme") } else { tr("switch_to_light_theme") };

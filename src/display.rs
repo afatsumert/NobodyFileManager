@@ -1,6 +1,23 @@
 use crate::i18n::{text as tr, interpolate as trf};
-use crate::{browser::SortField, glass, icons::{self, Icon}, theme};
-use eframe::egui::{self, Align, FontData, FontDefinitions, FontFamily, FontId, Id, Layout, Response, RichText, Ui, vec2};
+use crate::{browser::SortField, chrome, glass, icons::{self, Icon}, theme};
+use eframe::egui::{
+    self, Align, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Frame, Id,
+    Layout, Margin, Pos2, RichText, Stroke, Ui, ViewportBuilder, ViewportClass, ViewportCommand,
+    ViewportId, vec2,
+};
+
+pub const SETTINGS_WINDOW_SIZE: [f32; 2] = [440.0, 560.0];
+const SETTINGS_WINDOW_MIN_SIZE: [f32; 2] = [360.0, 420.0];
+
+// Ayrı Ayarlar penceresinin kalıcı viewport kimliğini döndürür.
+pub fn settings_viewport_id() -> ViewportId {
+    ViewportId::from_hash_of("nfm-settings-window")
+}
+
+// Ayrı Ayarlar penceresinin etkin dile uygun başlığını döndürür.
+pub fn settings_window_title() -> String {
+    format!("{} — NobodyFileManager", tr("settings"))
+}
 use std::{collections::BTreeMap, env, fs, io, io::Write, path::{Path, PathBuf}};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -115,11 +132,14 @@ pub fn install_fonts(ctx: &egui::Context) {
 
 const MIN_ICON: u16 = 16;
 const MAX_ICON: u16 = 256;
-const DEFAULT_ICON: u16 = 72;
+pub const DEFAULT_ICON: u16 = 72;
 const ZOOM_STEP: u16 = 8;
 const LARGE_ZOOM_STEP: u16 = 16;
 const MIN_TEXT: u8 = 11;
 const MAX_TEXT: u8 = 21;
+const MIN_CLIPBOARD_HISTORY: u8 = 5;
+const MAX_CLIPBOARD_HISTORY: u8 = 100;
+const DEFAULT_CLIPBOARD_HISTORY: u8 = 20;
 
 // Ayrıntılı liste görünümünde kullanıcı tarafından açılıp kapatılabilen ve sıralanabilen sütunlar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -252,6 +272,7 @@ pub struct DisplayOptions {
     pub startup_path: String,
     pub detail_columns: Vec<DetailColumn>,
     pub detail_widths: BTreeMap<DetailColumn, u16>,
+    pub clipboard_history_limit: u8,
     font: FileFont,
     text_size: u8,
 }
@@ -268,6 +289,7 @@ impl Default for DisplayOptions {
             light_theme: false, startup_path: String::new(),
             detail_columns: DetailColumn::DEFAULT_ORDER.to_vec(),
             detail_widths: BTreeMap::new(),
+            clipboard_history_limit: DEFAULT_CLIPBOARD_HISTORY,
             font: FileFont::Default, text_size: 14,
         }
     }
@@ -371,6 +393,12 @@ impl DisplayOptions {
             startup_path: saved["startup_path"].as_str().unwrap_or("").trim().to_owned(),
             detail_columns,
             detail_widths,
+            clipboard_history_limit: bounded_u8(
+                "clipboard_history_limit",
+                MIN_CLIPBOARD_HISTORY,
+                MAX_CLIPBOARD_HISTORY,
+                defaults.clipboard_history_limit,
+            ),
             font: FileFont::OPTIONS.into_iter()
                 .find(|font| saved["font"].as_str() == font.file()).unwrap_or_default(),
             text_size: bounded_u8("text_size", MIN_TEXT, MAX_TEXT, defaults.text_size),
@@ -404,6 +432,7 @@ impl DisplayOptions {
             "startup_path": self.startup_path.trim(),
             "detail_columns": columns,
             "detail_widths": widths,
+            "clipboard_history_limit": self.clipboard_history_limit,
             "font": self.font.file(),
             "text_size": self.text_size,
         }))?;
@@ -416,26 +445,89 @@ impl DisplayOptions {
         FontId::new(f32::from(self.text_size), self.font.family())
     }
 
-    pub fn menu(&mut self, ui: &mut Ui, button: &Response, view: &mut View, current_folder: Option<&Path>) {
-        let menu_id = Id::new("display-settings");
-        crate::glass::popup(ui, menu_id, button, egui::AboveOrBelow::Above,
-            egui::PopupCloseBehavior::CloseOnClickOutside, |ui| {
-            ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
-                ui.set_width(310.0);
-                ui.spacing_mut().item_spacing.y = 8.0;
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(tr("settings")).size(15.0).strong());
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        crate::theme::theme_toggle(ui, &mut self.light_theme);
-                    });
-                });
-                ui.separator();
+    // Ayarları ayrı bir işletim sistemi penceresinde (test ortamında gömülü pencerede) gösterir.
+    pub fn show_window(
+        &mut self,
+        ctx: &egui::Context,
+        open: &mut bool,
+        initial_pos: Option<Pos2>,
+        view: &mut View,
+        current_folder: Option<&Path>,
+    ) {
+        if !*open {
+            return;
+        }
+        let mut builder = ViewportBuilder::default()
+            .with_title(settings_window_title())
+            .with_inner_size(SETTINGS_WINDOW_SIZE)
+            .with_min_inner_size(SETTINGS_WINDOW_MIN_SIZE)
+            .with_resizable(true)
+            .with_decorations(false)
+            .with_icon(glass::application_icon());
+        if let Some(pos) = initial_pos {
+            builder = builder.with_position(pos);
+        }
 
+        ctx.show_viewport_immediate(settings_viewport_id(), builder, |ctx, class| {
+            if class == ViewportClass::Embedded {
+                // Çoklu pencere desteklemeyen ortamlarda (ör. başsız birim testleri) gömülü pencere kullanılır.
+                let mut window_open = *open;
+                egui::Window::new(tr("settings"))
+                    .id(Id::new("display-settings-window"))
+                    .open(&mut window_open)
+                    .resizable(true)
+                    .default_width(SETTINGS_WINDOW_SIZE[0])
+                    .show(ctx, |ui| {
+                        self.settings_contents(ui, view, current_folder);
+                    });
+                if !window_open {
+                    *open = false;
+                }
+                return;
+            }
+
+            if ctx.input(|input| input.viewport().close_requested()) {
+                *open = false;
+                return;
+            }
+            if !ctx.wants_keyboard_input() && ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+                *open = false;
+                return;
+            }
+
+            let surfaces = theme::surfaces(self.light_theme);
+            chrome::title_bar(ctx, tr("settings"), surfaces.window);
+            egui::CentralPanel::default()
+                .frame(Frame::new().fill(surfaces.window).inner_margin(Margin::same(18)))
+                .show(ctx, |ui| {
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            self.settings_contents(ui, view, current_folder);
+                        });
+                });
+            chrome::resize_border(ctx);
+        });
+    }
+
+    // Ayarlar penceresinin bölümlendirilmiş içeriğini çizer.
+    fn settings_contents(&mut self, ui: &mut Ui, view: &mut View, current_folder: Option<&Path>) {
+        ui.with_layout(Layout::top_down(Align::Min), |ui| {
+            ui.spacing_mut().item_spacing.y = 12.0;
+
+            ui.horizontal(|ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    theme::theme_toggle(ui, &mut self.light_theme);
+                });
+            });
+
+            // Dil seçimi kartı
+            settings_card(ui, |ui| {
                 ui.label(RichText::new(tr("language")).size(12.0).color(theme::muted(ui)));
                 ui.horizontal(|ui| {
                     let gap = ui.spacing().item_spacing.x;
                     let width = ((ui.available_width() - gap) / 2.0).max(1.0);
-                    // Açılır liste (ComboBox) üstteki Ayarlar popup'ını kapattığı için dil seçimi segment butonlarıyla yapılır.
                     for (option, label) in [
                         (crate::i18n::Language::Turkish, "Türkçe"),
                         (crate::i18n::Language::English, "English"),
@@ -445,8 +537,10 @@ impl DisplayOptions {
                         }
                     }
                 });
-                ui.separator();
+            });
 
+            // Görünüm ve tipografi kartı
+            settings_card(ui, |ui| {
                 ui.label(RichText::new(tr("view_2")).size(12.0).color(theme::muted(ui)));
                 ui.horizontal(|ui| {
                     let gap = ui.spacing().item_spacing.x;
@@ -458,6 +552,7 @@ impl DisplayOptions {
                     }
                 });
 
+                ui.add_space(2.0);
                 ui.label(RichText::new(tr("font")).size(12.0).color(theme::muted(ui)));
                 ui.horizontal(|ui| {
                     let gap = ui.spacing().item_spacing.x;
@@ -469,22 +564,35 @@ impl DisplayOptions {
                     }
                 });
 
-                ui.add_space(2.0);
-                egui::Grid::new("display-controls").num_columns(2).spacing([14.0, 8.0]).show(ui, |ui| {
+                ui.add_space(4.0);
+                egui::Grid::new("display-controls").num_columns(2).spacing([16.0, 10.0]).show(ui, |ui| {
                     ui.label(tr("icon_size"));
                     ui.add(egui::Slider::new(&mut self.icon_size, MIN_ICON..=MAX_ICON).suffix(" px"));
                     ui.end_row();
                     ui.label(tr("text_size"));
                     ui.add(egui::Slider::new(&mut self.text_size, MIN_TEXT..=MAX_TEXT).suffix(" pt"));
                     ui.end_row();
+                    ui.label(tr("clipboard_history_limit"));
+                    ui.add(egui::Slider::new(
+                        &mut self.clipboard_history_limit,
+                        MIN_CLIPBOARD_HISTORY..=MAX_CLIPBOARD_HISTORY,
+                    ));
+                    ui.end_row();
                 });
+            });
 
-                ui.separator();
+            // Dosya listesi tercihleri kartı
+            settings_card(ui, |ui| {
                 ui.checkbox(&mut self.single_line_names, tr("keep_file_names_on_one_line"));
                 ui.checkbox(&mut self.show_extensions, tr("show_file_extensions"));
                 ui.checkbox(&mut self.show_hidden, tr("show_hidden_files_and_folders"));
+            });
 
+            // Sistem entegrasyonu ve başlangıç klasörü kartı
+            settings_card(ui, |ui| {
+                folder_default_setting(ui);
                 ui.separator();
+
                 ui.label(RichText::new(tr("startup_folder")).size(12.0).color(theme::muted(ui)));
                 ui.add(
                     egui::TextEdit::singleline(&mut self.startup_path)
@@ -515,6 +623,50 @@ impl DisplayOptions {
     }
 }
 
+// Ayarlar penceresindeki ilgili seçenek grupları için kart yüzeyi çizer.
+fn settings_card(ui: &mut Ui, content: impl FnOnce(&mut Ui)) {
+    let dark = ui.visuals().dark_mode;
+    let fill = if dark { Color32::from_gray(54) } else { Color32::from_gray(248) };
+    let border = if dark { Color32::from_gray(68) } else { Color32::from_gray(222) };
+    Frame::new()
+        .fill(fill)
+        .stroke(Stroke::new(1.0_f32, border))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::same(14))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 8.0;
+            content(ui);
+        });
+}
+
+fn folder_default_setting(ui: &mut Ui) {
+    let error_id = ui.id().with("folder-default-error");
+    match crate::folder_default::enabled() {
+        Ok(mut enabled) => {
+            if ui.checkbox(&mut enabled, tr("default_folder_app"))
+                .on_hover_text(tr("default_folder_app_hint")).changed()
+            {
+                let error = crate::folder_default::set_enabled(enabled).err().map(|error| error.to_string());
+                ui.data_mut(|data| {
+                    data.remove::<String>(error_id);
+                    if let Some(error) = error {
+                        data.insert_temp(error_id, error);
+                    }
+                });
+            }
+            if let Some(error) = ui.data(|data| data.get_temp::<String>(error_id)) {
+                ui.colored_label(ui.visuals().error_fg_color,
+                    trf("default_folder_app_error", &[("error", error)]));
+            }
+        }
+        Err(error) => {
+            ui.colored_label(ui.visuals().error_fg_color,
+                trf("default_folder_app_error", &[("error", error.to_string())]));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -537,6 +689,7 @@ mod tests {
             light_theme: true, startup_path: r"C:\Projeler".into(),
             detail_columns: vec![DetailColumn::Created, DetailColumn::Name, DetailColumn::Size],
             detail_widths,
+            clipboard_history_limit: 35,
             font: FileFont::Consolas, text_size: 18,
         };
         saved.save(directory.path()).unwrap();
@@ -612,13 +765,12 @@ mod tests {
     }
 
     #[test]
-    fn language_switch_keeps_settings_popup_open() {
+    fn language_switch_keeps_settings_window_open() {
         let ctx = egui::Context::default();
         let mut options = DisplayOptions::default();
         assert_eq!(options.language, crate::i18n::Language::Turkish);
         let mut view = View::Grid;
-        let menu_id = Id::new("display-settings");
-        ctx.memory_mut(|memory| memory.open_popup(menu_id));
+        let mut open = true;
 
         let mut run = |time, events| {
             ctx.run(egui::RawInput {
@@ -627,10 +779,7 @@ mod tests {
                 events,
                 ..Default::default()
             }, |ctx| {
-                egui::TopBottomPanel::bottom("settings-test-footer").show(ctx, |ui| {
-                    let button = ui.button("Ayarlar");
-                    options.menu(ui, &button, &mut view, None);
-                });
+                options.show_window(ctx, &mut open, None, &mut view, None);
             })
         };
 
@@ -657,6 +806,25 @@ mod tests {
         }]);
 
         assert_eq!(options.language, crate::i18n::Language::English);
-        assert!(ctx.memory(|memory| memory.is_popup_open(menu_id)));
+        assert!(open);
+    }
+
+    #[test]
+    fn closed_settings_window_renders_nothing() {
+        let ctx = egui::Context::default();
+        let mut options = DisplayOptions::default();
+        let mut view = View::Grid;
+        let mut open = false;
+
+        let output = ctx.run(egui::RawInput {
+            time: Some(0.0),
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 760.0))),
+            ..Default::default()
+        }, |ctx| {
+            options.show_window(ctx, &mut open, None, &mut view, None);
+        });
+
+        assert!(!open);
+        assert!(output.shapes.iter().all(|s| text_position(&s.shape, "English").is_none()));
     }
 }

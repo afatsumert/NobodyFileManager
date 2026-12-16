@@ -1,4 +1,4 @@
-use crate::{i18n::text as tr, icons::{self, Icon}};
+use crate::{browser::{Location, is_drive_path}, i18n::text as tr, icons::{self, Icon}};
 use eframe::egui::{
     self, Button, Id, Key, Modifiers, Sense, TextEdit, TextStyle, Ui,
     text::{CCursor, CCursorRange},
@@ -17,7 +17,23 @@ pub struct AddressBar {
 
 struct Segment {
     label: String,
-    path: PathBuf,
+    target: Location,
+}
+
+impl Segment {
+    fn label(&self) -> &str {
+        match &self.target {
+            Location::Computer => tr("this_pc"),
+            Location::Folder(_) => &self.label,
+        }
+    }
+
+    fn tooltip(&self) -> String {
+        match &self.target {
+            Location::Computer => self.label().into(),
+            Location::Folder(path) => path.display().to_string(),
+        }
+    }
 }
 
 impl AddressBar {
@@ -27,6 +43,16 @@ impl AddressBar {
 
     pub fn set_path(&mut self, path: &Path) {
         self.segments = segments(path);
+        self.pending_click = None;
+    }
+
+    pub fn is_computer(&self) -> bool {
+        matches!(self.segments.last().map(|segment| &segment.target), Some(Location::Computer))
+    }
+
+    pub fn set_computer(&mut self) {
+        self.segments = vec![computer_segment()];
+        self.segment_rects.clear();
         self.pending_click = None;
     }
 
@@ -43,13 +69,13 @@ impl AddressBar {
             .map(|(path, rect)| (path.clone(), *rect))
     }
 
-    pub fn show(&mut self, ui: &mut Ui, tab_id: u64, loading: Option<&Path>) -> Option<PathBuf> {
+    pub fn show(&mut self, ui: &mut Ui, tab_id: u64, loading: Option<&Path>) -> Option<Location> {
         if ui.input_mut(|input| input.consume_key(Modifiers::CTRL, Key::L)) {
             self.begin_edit(loading);
         }
         if self.edit.is_some() {
             self.segment_rects.clear();
-            return self.show_editor(ui, tab_id);
+            return self.show_editor(ui, tab_id).map(Location::Folder);
         }
 
         self.segment_rects.clear();
@@ -72,10 +98,10 @@ impl AddressBar {
                         crate::glass::popup(ui, id, &overflow, egui::AboveOrBelow::Below,
                             egui::PopupCloseBehavior::CloseOnClick, |ui| {
                             for segment in &self.segments[..first] {
-                                if ui.button(&segment.label).on_hover_text(segment.path.display().to_string())
+                                if ui.button(segment.label()).on_hover_text(segment.tooltip())
                                     .clicked()
                                 {
-                                    menu_path = Some(segment.path.clone());
+                                    menu_path = Some(segment.target.clone());
                                     ui.close_menu();
                                 }
                             }
@@ -87,13 +113,15 @@ impl AddressBar {
                             ui.weak("›");
                         }
                         let current = index + 1 == self.segments.len();
-                        let label = egui::RichText::new(&segment.label);
+                        let label = egui::RichText::new(segment.label());
                         let label = if current { label.strong() } else { label };
                         let response = ui.add_sized(
                             [segment_width(ui, segment), 24.0],
                             Button::new(label).frame(false).truncate(),
-                        ).on_hover_text(segment.path.display().to_string());
-                        self.segment_rects.push((segment.path.clone(), response.rect));
+                        ).on_hover_text(segment.tooltip());
+                        if let Location::Folder(path) = &segment.target {
+                            self.segment_rects.push((path.clone(), response.rect));
+                        }
                         double_click |= response.double_clicked();
                         if response.clicked() && !current {
                             clicked = Some(index);
@@ -133,7 +161,7 @@ impl AddressBar {
                 ui.ctx().request_repaint_after(Duration::from_secs_f64(deadline - now));
             } else if !held {
                 self.pending_click = None;
-                return Some(self.segments[index].path.clone());
+                return Some(self.segments[index].target.clone());
             }
         }
         None
@@ -155,7 +183,10 @@ impl AddressBar {
     fn begin_edit(&mut self, loading: Option<&Path>) {
         self.pending_click = None;
         self.edit.get_or_insert_with(|| {
-            self.segments.last().map(|segment| segment.path.as_path())
+            self.segments.last().and_then(|segment| match &segment.target {
+                Location::Folder(path) => Some(path.as_path()),
+                Location::Computer => None,
+            })
                 .or(loading).map(|path| path.display().to_string()).unwrap_or_default()
         });
         self.focus_edit = true;
@@ -201,7 +232,7 @@ impl AddressBar {
 fn segment_width(ui: &Ui, segment: &Segment) -> f32 {
     let font = TextStyle::Button.resolve(ui.style());
     let width = ui.fonts(|fonts| {
-        fonts.layout_no_wrap(segment.label.clone(), font, ui.visuals().text_color()).size().x
+        fonts.layout_no_wrap(segment.label().into(), font, ui.visuals().text_color()).size().x
     });
     (width + 12.0).clamp(30.0, 160.0)
 }
@@ -210,10 +241,17 @@ fn segments(path: &Path) -> Vec<Segment> {
     let mut segments: Vec<_> = path.ancestors().take_while(|ancestor| ancestor.is_absolute())
         .map(|ancestor| Segment {
             label: super::folder_name(ancestor),
-            path: ancestor.to_path_buf(),
+            target: Location::Folder(ancestor.to_path_buf()),
         }).collect();
     segments.reverse();
+    if is_drive_path(path) {
+        segments.insert(0, computer_segment());
+    }
     segments
+}
+
+fn computer_segment() -> Segment {
+    Segment { target: Location::Computer, label: String::new() }
 }
 
 #[cfg(test)]
@@ -228,7 +266,12 @@ mod tests {
                 r"\\sunucu\paylasim\", r"\\sunucu\paylasim\Proje", r"\\sunucu\paylasim\Proje\Görseller",
             ]),
         ] {
-            let paths: Vec<_> = segments(Path::new(path)).into_iter().map(|segment| segment.path).collect();
+            let segments = segments(Path::new(path));
+            assert_eq!(matches!(segments[0].target, Location::Computer), is_drive_path(Path::new(path)));
+            let paths: Vec<_> = segments.into_iter().filter_map(|segment| match segment.target {
+                Location::Computer => None,
+                Location::Folder(path) => Some(path),
+            }).collect();
             assert_eq!(paths, expected.map(PathBuf::from));
         }
     }
@@ -266,7 +309,7 @@ mod tests {
         frame(0.0, None);
         frame(1.0, Some(true));
         assert_eq!(frame(1.05, Some(false)), None);
-        assert_eq!(frame(1.5, None), Some(PathBuf::from(r"C:\")));
+        assert_eq!(frame(1.5, None), Some(Location::Computer));
 
         frame(2.0, Some(true));
         assert_eq!(frame(2.05, Some(false)), None);

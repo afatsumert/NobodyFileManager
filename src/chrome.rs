@@ -6,13 +6,14 @@ use eframe::egui::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::{HashMap, HashSet},
     fs, io,
     path::Path,
     ptr::null_mut,
     time::{Duration, Instant},
 };
 use windows_sys::Win32::{
-    Foundation::{HWND, RECT},
+    Foundation::{BOOL, HWND, LPARAM, RECT},
     Graphics::{
         Dwm::{
             DWMNCRP_ENABLED, DWMWCP_DONOTROUND, DWMWCP_ROUND, DWMWA_BORDER_COLOR,
@@ -21,14 +22,14 @@ use windows_sys::Win32::{
         },
         Gdi::{CreateRoundRectRgn, DeleteObject, SetWindowRgn},
     },
-    System::LibraryLoader::GetModuleHandleW,
+    System::{LibraryLoader::GetModuleHandleW, Threading::GetCurrentThreadId},
     UI::{
         Controls::MARGINS,
         WindowsAndMessaging::{
-            GetSystemMetrics, GetWindowRect, ICON_BIG, ICON_SMALL, IMAGE_ICON, IsIconic,
-            IsZoomed, LR_DEFAULTCOLOR, LoadImageW, SM_CXICON, SM_CXSMICON, SM_CXVIRTUALSCREEN,
-            SM_CYICON, SM_CYSMICON, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
-            SendMessageW, WM_SETICON,
+            EnumThreadWindows, GetClassNameW, GetSystemMetrics, GetWindowRect, ICON_BIG,
+            ICON_SMALL, IMAGE_ICON, IsIconic, IsWindowVisible, IsZoomed, LR_DEFAULTCOLOR,
+            LoadImageW, SM_CXICON, SM_CXSMICON, SM_CXVIRTUALSCREEN, SM_CYICON, SM_CYSMICON,
+            SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SendMessageW, WM_SETICON,
         },
     },
 };
@@ -117,7 +118,16 @@ fn draw_control_icon(painter: &Painter, center: Pos2, control: WindowControl, co
     }
 }
 
-pub fn title(ui: &mut Ui, folder: &str) {
+pub fn title_bar(ctx: &egui::Context, caption: &str, fill: Color32) {
+    // Her pencerenin başlık paneli ve düğme animasyonları kendi viewport kimliğine bağlı tutulur.
+    let viewport = ctx.viewport_id();
+    egui::TopBottomPanel::top(egui::Id::new(("native-title", viewport)))
+        .show_separator_line(false)
+        .frame(egui::Frame::new().fill(fill))
+        .show(ctx, |ui| title(ui, caption));
+}
+
+fn title(ui: &mut Ui, caption: &str) {
     let right = ui.max_rect().right().min(ui.clip_rect().right());
     let width = (right - ui.cursor().left()).max(0.0);
     let size = vec2(width, TITLE_HEIGHT);
@@ -125,8 +135,9 @@ pub fn title(ui: &mut Ui, folder: &str) {
     let maximized = ui.input(|input| input.viewport().maximized.unwrap_or(false));
     let controls_left = area.right() - CONTROL_MARGIN - CONTROL_WIDTH * 3.0;
     let title_rect = Rect::from_min_max(area.left_top(), pos2(controls_left, area.bottom()));
-    let drag = ui.interact(title_rect, ui.id().with("window-title"), Sense::click_and_drag());
-    let caption = WidgetText::from(RichText::new(folder).size(14.0).strong()).into_galley(
+    let viewport = ui.ctx().viewport_id();
+    let drag = ui.interact(title_rect, ui.id().with(("window-title", viewport)), Sense::click_and_drag());
+    let caption = WidgetText::from(RichText::new(caption).size(14.0).strong()).into_galley(
         ui,
         Some(TextWrapMode::Truncate),
         (title_rect.width() - 32.0).max(1.0),
@@ -157,7 +168,7 @@ pub fn title(ui: &mut Ui, folder: &str) {
         let center = pos2(controls_left + (index as f32 + 0.5) * CONTROL_WIDTH, area.center().y);
         let rect = Rect::from_center_size(center, vec2(34.0, 26.0));
         let button = ui
-            .interact(rect, ui.id().with(("window-button", index)), Sense::click())
+            .interact(rect, ui.id().with(("window-button", viewport, index)), Sense::click())
             .on_hover_cursor(CursorIcon::PointingHand);
         button.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, label));
         let hover = ui.ctx().animate_bool_with_time(
@@ -199,20 +210,34 @@ enum WindowFrameState {
 
 #[derive(Default)]
 pub struct WindowCorners {
-    applied: Option<(isize, WindowFrameState)>,
-    cleared_gdi_for_dwm: Option<isize>,
-    icon_applied: Option<isize>,
+    applied: HashMap<isize, WindowFrameState>,
+    cleared_gdi_for_dwm: HashSet<isize>,
+    icon_applied: HashSet<isize>,
 }
 
 impl WindowCorners {
+    // Ana pencere ve aynı UI iş parçacığındaki tüm görünür NFM pencerelerine yuvarlatılmış köşe uygular.
     pub fn update(&mut self, handle: isize, native_scale: f32, dark: bool) {
         if handle == 0 {
             return;
         }
+        let windows = matching_thread_windows(handle);
+        for &window_handle in &windows {
+            self.update_window(window_handle, native_scale, dark);
+        }
+        // Kapanan ikincil pencerelerin önbellek kayıtlarını temizler.
+        self.applied.retain(|window_handle, _| windows.contains(window_handle));
+        self.cleared_gdi_for_dwm.retain(|window_handle| windows.contains(window_handle));
+        self.icon_applied.retain(|window_handle| windows.contains(window_handle));
+    }
+
+    fn update_window(&mut self, handle: isize, native_scale: f32, dark: bool) {
+        if handle == 0 {
+            return;
+        }
         let hwnd = handle as HWND;
-        if self.icon_applied != Some(handle) {
+        if self.icon_applied.insert(handle) {
             apply_window_icon(hwnd);
-            self.icon_applied = Some(handle);
         }
         // HWND yerel pencereye aittir ve UI iş parçacığında kullanılır.
         if unsafe { IsIconic(hwnd) } != 0 {
@@ -220,16 +245,15 @@ impl WindowCorners {
         }
         let maximized = unsafe { IsZoomed(hwnd) } != 0;
         let dwm_state = WindowFrameState::Dwm { maximized, dark };
-        if self.applied == Some((handle, dwm_state)) {
+        if self.applied.get(&handle) == Some(&dwm_state) {
             return;
         }
         if apply_dwm_frame(hwnd, maximized, dark) {
-            if self.cleared_gdi_for_dwm != Some(handle) {
+            if self.cleared_gdi_for_dwm.insert(handle) {
                 // Önceden atanmış GDI kırpma bölgesi varsa DWM gölgesini engellememesi için temizlenir.
                 let _ = apply_shape(hwnd, WindowShape::Rectangular);
-                self.cleared_gdi_for_dwm = Some(handle);
             }
-            self.applied = Some((handle, dwm_state));
+            self.applied.insert(handle, dwm_state);
             return;
         }
         let shape = if maximized {
@@ -254,13 +278,58 @@ impl WindowCorners {
             WindowShape::Rounded { width, height, diameter }
         };
         let gdi_state = WindowFrameState::Gdi(shape);
-        if self.applied == Some((handle, gdi_state)) {
+        if self.applied.get(&handle) == Some(&gdi_state) {
             return;
         }
         if apply_shape(hwnd, shape) {
-            self.applied = Some((handle, gdi_state));
+            self.applied.insert(handle, gdi_state);
         }
     }
+}
+
+// Pencerenin Win32 sınıf adını UTF-16 olarak okur.
+fn window_class_name(hwnd: HWND) -> Vec<u16> {
+    let mut buffer = [0_u16; 128];
+    let len = unsafe { GetClassNameW(hwnd, buffer.as_mut_ptr(), buffer.len() as i32) };
+    if len <= 0 {
+        return Vec::new();
+    }
+    buffer[..len as usize].to_vec()
+}
+
+// Ana pencereyle aynı Win32 sınıfına sahip görünür üst düzey uygulama pencerelerini toplar.
+fn matching_thread_windows(primary: isize) -> Vec<isize> {
+    struct Collector {
+        class_name: Vec<u16>,
+        handles: Vec<isize>,
+    }
+
+    unsafe extern "system" fn collect_window(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let collector = unsafe { &mut *(lparam as *mut Collector) };
+        if unsafe { IsWindowVisible(hwnd) } != 0
+            && !collector.class_name.is_empty()
+            && window_class_name(hwnd) == collector.class_name
+        {
+            let handle = hwnd as isize;
+            if !collector.handles.contains(&handle) {
+                collector.handles.push(handle);
+            }
+        }
+        1
+    }
+
+    let mut collector = Collector {
+        class_name: window_class_name(primary as HWND),
+        handles: vec![primary],
+    };
+    unsafe {
+        EnumThreadWindows(
+            GetCurrentThreadId(),
+            Some(collect_window),
+            (&raw mut collector) as LPARAM,
+        );
+    }
+    collector.handles
 }
 
 // Pencere çerçevesine hafif DWM gölgesi ve yuvarlatılmış köşe uygular.
@@ -652,9 +721,50 @@ mod tests {
         let mut corners = WindowCorners::default();
         corners.update(window as isize, 1.0, false);
         corners.update(window as isize, 1.0, true);
-        assert!(corners.applied.is_some());
+        assert!(corners.applied.contains_key(&(window as isize)));
         unsafe {
             DestroyWindow(window);
+        }
+    }
+
+    #[test]
+    fn dwm_frame_applies_to_visible_sibling_windows_and_cleans_up_closed_ones() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::WS_VISIBLE;
+        let class: Vec<u16> = "STATIC".encode_utf16().chain([0]).collect();
+        let make_window = || unsafe {
+            CreateWindowExW(
+                0,
+                class.as_ptr(),
+                std::ptr::null(),
+                WS_POPUP | WS_VISIBLE,
+                0,
+                0,
+                160,
+                80,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                std::ptr::null(),
+            )
+        };
+        let primary = make_window();
+        let sibling = make_window();
+        assert!(!primary.is_null() && !sibling.is_null());
+
+        let mut corners = WindowCorners::default();
+        corners.update(primary as isize, 1.0, true);
+        assert!(corners.applied.contains_key(&(primary as isize)));
+        assert!(corners.applied.contains_key(&(sibling as isize)));
+
+        unsafe {
+            DestroyWindow(sibling);
+        }
+        corners.update(primary as isize, 1.0, true);
+        assert!(corners.applied.contains_key(&(primary as isize)));
+        assert!(!corners.applied.contains_key(&(sibling as isize)));
+
+        unsafe {
+            DestroyWindow(primary);
         }
     }
 
@@ -879,6 +989,42 @@ mod tests {
         tracker.flush(Some(dir.path()));
         let after_min = WindowPlacement::read(dir.path()).unwrap();
         assert_eq!(after_min, saved);
+    }
+
+    #[test]
+    fn title_bar_hover_animations_stay_isolated_per_viewport() {
+        const WIDTH: f32 = 600.0;
+        let ctx = egui::Context::default();
+        let close_point = pos2(WIDTH - CONTROL_MARGIN - 0.5 * CONTROL_WIDTH, TITLE_HEIGHT / 2.0);
+        let secondary_id = egui::ViewportId::from_hash_of("properties-window");
+
+        let run_viewport = |viewport_id: egui::ViewportId, time: f64, pointer: Option<Pos2>| {
+            let mut input = egui::RawInput {
+                viewport_id,
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(WIDTH, 100.0))),
+                time: Some(time),
+                events: pointer.into_iter().map(egui::Event::PointerMoved).collect(),
+                ..Default::default()
+            };
+            input.viewports.entry(viewport_id).or_default();
+            ctx.run(input, |ctx| title_bar(ctx, "Pencere", Color32::from_gray(24)))
+        };
+
+        // İkincil pencerede kapat düğmesinin üzerine gelinir.
+        let _ = run_viewport(egui::ViewportId::ROOT, 0.0, None);
+        let _ = run_viewport(secondary_id, 0.0, Some(close_point));
+        let secondary_out = run_viewport(secondary_id, 0.25, Some(close_point));
+        // Ana pencerede işaretçi düğmenin üzerinde değildir.
+        let root_out = run_viewport(egui::ViewportId::ROOT, 0.26, None);
+
+        let has_hover_pill = |out: &egui::FullOutput| {
+            out.shapes.iter().any(|clipped| match &clipped.shape {
+                egui::Shape::Rect(rect) => rect.fill.a() > 0 && rect.fill.r() > rect.fill.b(),
+                _ => false,
+            })
+        };
+        assert!(has_hover_pill(&secondary_out));
+        assert!(!has_hover_pill(&root_out));
     }
 
     #[test]

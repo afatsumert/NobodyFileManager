@@ -198,7 +198,7 @@ impl FileLayout {
                 opened_now = true;
             }
             if response.on_hover_text(title).clicked() {
-                action = Some(Sort { field, descending: field == sort.field && !sort.descending });
+                action = Some(sort.toggle_column(field));
             }
             left += width;
         }

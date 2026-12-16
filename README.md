@@ -60,10 +60,12 @@
 
 | Area | Capabilities |
 | :--- | :--- |
-| **Tabs & Split Panes** | Multi-tab browsing, horizontal/vertical split views, independent view mode (`List`, `Details`, `Grid`) and sorting per pane, middle-click folders/shortcuts to open in a new tab, and multi-window launch (`Open in new window`). |
+| **Tabs, Split Panes & Sessions** | Multi-tab browsing, horizontal/vertical split views, independent view mode (`List`, `Details`, `Grid`) and sorting per pane, middle-click folders/shortcuts to open in a new tab, multi-window launch (`Open in new window`), multi-tab close confirmation (`Close all` / `Close current tab only`), and optional session restore on launch. |
+| **Built-in Archive Support** | Open and browse `.zip`, `.rar`, and `.7z` archives like regular folders (including password-protected archives), extract in-place or to a subfolder, and compress selected files/folders into `.zip`. |
+| **Details & Preview Pane** | Toggleable right-hand preview panel (`Alt+P`) with instant previews for images/SVG, text/code, PDF, audio & video playback, archive contents, and an offline WebGL **3D Model Viewer** (`.obj`, `.stl`, `.glb`, `.gltf`, `.ply`). |
 | **File Operations & Visuals** | Inline renaming (`F2` or slow click), marquee & multi-selection, drag-and-drop (`Ctrl` copy, `Shift` move, right-drag menu), custom folder colors, document leaf previews, and real image thumbnails. |
-| **FTP & Explicit FTPS** | Saved FTP/FTPS profiles with DPAPI-encrypted credentials, recursive folder transfers, upload conflict prompts, remote bookmarks, and "Open in Web Tab" support. |
-| **WebView2 Browser Tabs** | Open web pages and published FTP URLs inside NFM tabs with web bookmarks and unified toolbar height. Press **F12** or click the code icon in the web address bar to open the active page in Edge DevTools. **Device preview** supports portrait and landscape, a resizable **Responsive** viewport, and editable device profiles that are saved between sessions. |
+| **FTP & Explicit FTPS** | Saved FTP/FTPS profiles with DPAPI-encrypted credentials, recursive folder transfers & non-empty directory deletion, upload conflict prompts, remote bookmarks, and "Open in Web Tab" support. |
+| **WebView2 Browser & Drag-to-Web Upload** | Open web pages and published FTP URLs inside NFM tabs with web bookmarks and unified toolbar height. Drag files directly from **local folders or FTP servers** into web pages (such as Gmail attachments or HTML5 upload drop zones). Press **F12** or click the code icon in the web address bar to open the active page in Edge DevTools. **Device preview** supports portrait and landscape, a resizable **Responsive** viewport, and editable device profiles that are saved between sessions. |
 | **Integrated PowerShell** | Embedded PowerShell console scoped to the active directory, plus an optional local HTTPS development server. |
 | **Bilingual UI & Themes** | Instant switching between **English** and **Türkçe** plus **Dark / Light** theme in **Settings**. Preferences persist automatically. |
 
@@ -132,10 +134,12 @@ Edit [`locales/en.json`](locales/en.json) and [`locales/tr.json`](locales/tr.jso
 
 | Alan | Yetenekler |
 | :--- | :--- |
-| **Sekmeler ve Bölünmüş Görünüm** | Tek pencerede çoklu sekme, yatay/dikey bölünebilen bölmeler, her bölme için bağımsız görünüm (`Liste`, `Ayrıntılar`, `Simge`) ve sıralama, orta tekerlek ile klasör ve kısayolları hızlıca yeni sekmede açma, çoklu pencere desteği (`Yeni pencerede aç`). |
+| **Sekmeler, Bölünmüş Görünüm ve Oturum** | Tek pencerede çoklu sekme, yatay/dikey bölünebilen bölmeler, her bölme için bağımsız görünüm (`Liste`, `Ayrıntılar`, `Simge`) ve sıralama, orta tekerlek ile klasör ve kısayolları yeni sekmede açma, çoklu pencere desteği, birden fazla sekme açıkken kapatma uyarısı (`Hepsini kapat` / `Sadece geçerli sekmeyi kapat`) ve açılışta son oturumu geri yükleme. |
+| **Dahili Arşiv Desteği** | `.zip`, `.rar` ve `.7z` arşivlerini klasör gibi açıp içinde gezinme (şifreli arşivler dahil), buraya veya alt klasöre çıkarma ve seçili öğeleri `.zip` olarak sıkıştırma. |
+| **Ayrıntılar ve Önizleme Paneli** | Sağ tarafta açılıp kapanabilen önizleme paneli (`Alt+P`) ile görsel/SVG, metin/kod, PDF, müzik/video oynatma, arşiv özeti ve çevrimdışı WebGL **3D Model Görüntüleyici** (`.obj`, `.stl`, `.glb`, `.gltf`, `.ply`). |
 | **Dosya İşlemleri ve Görsellik** | Yerinde yeniden adlandırma (`F2` veya yavaş tıklama), alan sürükleyerek çoklu seçim, sürükle-bırak (`Ctrl` ile kopyala, `Shift` ile taşı, sağ tıkla sürüklemede taşıma/kopyalama menüsü), klasör renklendirme ve görsel önizlemeleri. |
-| **FTP ve Explicit FTPS** | DPAPI ile şifrelenmiş sunucu profilleri, alt klasörleriyle toplu aktarım, yükleme çakışma seçenekleri, uzak klasör yer imleri ve FTP dosyalarını WebView2 sekmesinde açma. |
-| **WebView2 Sekmeleri** | Uygulamadan ayrılmadan web sayfalarını ve yayımlanan FTP bağlantılarını açma, web yer imleri yönetimi. Etkin sayfanın Edge geliştirici araçlarını açmak için **F12** tuşuna bas veya web adres çubuğundaki kod simgesine tıkla. **Cihaz önizleme** dikey ve yatay görünümü, serbest boyutlandırılabilen **Responsive** seçeneğini ve düzenlenip kalıcı olarak kaydedilebilen cihaz profillerini destekler. |
+| **FTP ve Explicit FTPS** | DPAPI ile şifrelenmiş sunucu profilleri, alt klasörleriyle toplu aktarım ve dolu klasör silme, yükleme çakışma seçenekleri, uzak klasör yer imleri ve FTP dosyalarını WebView2 sekmesinde açma. |
+| **WebView2 Sekmeleri ve Web’e Sürükle-Bırak** | Uygulamadan ayrılmadan web sayfalarını ve yayımlanan FTP bağlantılarını açma, web yer imleri yönetimi. **Yerel klasörlerden veya FTP sunucularından** sürüklenen dosyaları doğrudan Gmail eklerine veya dosya yükleme destekleyen web sayfalarına bırakma. Etkin sayfanın Edge geliştirici araçlarını açmak için **F12** tuşuna bas veya web adres çubuğundaki kod simgesine tıkla. **Cihaz önizleme** dikey ve yatay görünümü, serbest boyutlandırılabilen **Responsive** seçeneğini ve düzenlenip kalıcı olarak kaydedilebilen cihaz profillerini destekler. |
 | **Dahili PowerShell ve Yerel HTTPS** | Açık klasörde başlayan pencere içi PowerShell terminali ve tek tıkla yerel HTTPS geliştirme sunucusu. |
 | **Türkçe / İngilizce ve Tema** | **Ayarlar** menüsünden anında **Türkçe / English** dil değişimi ve **Koyu / Açık Tema** seçimi; tüm tercihler otomatik kaydedilir. |
 

@@ -1,5 +1,6 @@
 use crate::i18n::{text as tr};
 use crate::shortcuts::Apartment;
+use crate::transfer::{Operation, Transfer};
 use clipboard_win::{Clipboard, formats::CF_HDROP, raw};
 use std::{
     ffi::OsStr,
@@ -8,7 +9,7 @@ use std::{
     num::NonZeroU32,
     os::windows::ffi::OsStrExt,
     path::{Path, PathBuf},
-    sync::mpsc::{self, Receiver, TryRecvError},
+    sync::{Arc, mpsc::{self, Receiver, TryRecvError}},
     thread,
 };
 use windows::{
@@ -206,7 +207,7 @@ impl Job {
     }
 
     // False indicates cancellation or a partially completed native operation.
-    fn run(&self, owner: isize) -> io::Result<bool> {
+    fn run(&self, owner: isize, transfer: Option<&Arc<Transfer>>) -> io::Result<bool> {
         if let Self::FtpDownload { profile, source, folder } = self {
             crate::ftp::copy_to_local(profile.clone(), source, folder.clone())?;
             return Ok(true);
@@ -225,10 +226,14 @@ impl Job {
             }
             return Ok(true);
         }
-        self.run_shell(owner).map_err(io::Error::other)
+        match self.run_shell(owner, transfer) {
+            Err(error) if transfer.is_some_and(|transfer| transfer.cancelled())
+                && crate::transfer::is_cancellation(error.code()) => Ok(false),
+            result => result.map_err(io::Error::other),
+        }
     }
 
-    fn run_shell(&self, owner: isize) -> windows::core::Result<bool> {
+    fn run_shell(&self, owner: isize, transfer: Option<&Arc<Transfer>>) -> windows::core::Result<bool> {
         let _apartment = Apartment::new().map_err(windows::core::Error::from)?;
         let operation: IFileOperation = unsafe { CoCreateInstance(&FileOperation, None, CLSCTX_INPROC_SERVER)? };
         let mut flags = FOF_ALLOWUNDO | FOFX_ADDUNDORECORD;
@@ -243,6 +248,9 @@ impl Job {
 
         unsafe {
             operation.SetOperationFlags(flags)?;
+            if let Some(transfer) = transfer {
+                operation.SetProgressDialog(&crate::transfer::shell_dialog(Arc::clone(transfer)))?;
+            }
             if owner != 0 {
                 operation.SetOwnerWindow(HWND(owner as *mut _))?;
             }
@@ -316,6 +324,7 @@ pub struct Pending {
     pub folders: Vec<PathBuf>,
     pub sequence: Option<NonZeroU32>,
     pub renamed_path: Option<(PathBuf, PathBuf)>,
+    pub transfer: Option<Arc<Transfer>>,
     result: Receiver<io::Result<bool>>,
 }
 
@@ -331,11 +340,27 @@ impl Pending {
             Job::Rename { path, name } => Some((path.clone(), path.with_file_name(name))),
             _ => None,
         };
+        let transfer = match &job {
+            Job::Transfer { paths, folder, cut, .. } => {
+                let operation = if *cut { Operation::Move(folder.clone()) } else { Operation::Copy(folder.clone()) };
+                Some(Arc::new(Transfer::new(paths, operation)))
+            }
+            Job::Delete(paths) => Some(Arc::new(Transfer::new(paths, Operation::Delete))),
+            _ => None,
+        };
+        let worker_transfer = transfer.clone();
         let (send, result) = mpsc::channel();
         thread::Builder::new().name("nfm-file-operation".into()).spawn(move || {
-            let _ = send.send(job.run(owner));
+            if let Some(transfer) = &worker_transfer
+                && let Job::Transfer { paths, .. } | Job::Delete(paths) = &job
+                && let [path] = paths.as_slice()
+                && fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir())
+            {
+                transfer.set_folder_item();
+            }
+            let _ = send.send(job.run(owner, worker_transfer.as_ref()));
         })?;
-        Ok(Self { label, folders, sequence, renamed_path, result })
+        Ok(Self { label, folders, sequence, renamed_path, transfer, result })
     }
 
     pub fn poll(&self) -> Option<io::Result<bool>> {
@@ -359,13 +384,17 @@ mod tests {
         for name in ["source", "destination"] {
             assert!(Job::Create {
                 folder: root.path().into(), name: name.into(), directory: true,
-            }.run(0).unwrap());
+            }.run(0, None).unwrap());
         }
         let original = source.join("Örnek.txt");
         fs::write(&original, b"NFM").unwrap();
-        let transfer = |path: &Path, folder: &Path, cut| Job::Transfer {
-            paths: vec![path.to_path_buf()], folder: folder.to_path_buf(), cut, sequence: None,
-        }.run(0).unwrap();
+        let transfer = |path: &Path, folder: &Path, cut| {
+            let paths = vec![path.to_path_buf()];
+            let operation = if cut { Operation::Move(folder.to_path_buf()) } else { Operation::Copy(folder.to_path_buf()) };
+            let progress = Arc::new(Transfer::new(&paths, operation));
+            Job::Transfer { paths, folder: folder.to_path_buf(), cut, sequence: None }
+                .run(0, Some(&progress)).unwrap()
+        };
 
         assert!(transfer(&original, &destination, false));
         assert_eq!(fs::read(destination.join("Örnek.txt")).unwrap(), b"NFM");
@@ -373,7 +402,7 @@ mod tests {
         assert!(transfer(&original, &source, false));
         assert_eq!(fs::read_dir(&source).unwrap().count(), 2);
 
-        assert!(Job::Rename { path: original.clone(), name: "Taşınacak.txt".into() }.run(0).unwrap());
+        assert!(Job::Rename { path: original.clone(), name: "Taşınacak.txt".into() }.run(0, None).unwrap());
         let renamed = source.join("Taşınacak.txt");
         assert!(transfer(&renamed, &destination, true));
         assert!(!renamed.exists());
@@ -388,8 +417,25 @@ mod tests {
         let same_name = Job::Create {
             folder: root.path().into(), name: "example.txt".into(), directory: false,
         };
-        assert_eq!(same_name.run(0).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(same_name.run(0, None).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
         assert_eq!(fs::read(path).unwrap(), b"original");
         assert!(validate_name(r"..\out").is_err());
+    }
+
+    #[test]
+    fn windows_copy_can_be_cancelled_without_removing_the_source() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("cancel.bin");
+        let destination = root.path().join("destination");
+        fs::create_dir(&destination).unwrap();
+        fs::File::create(&source).unwrap().set_len(32 * 1024 * 1024).unwrap();
+        let paths = vec![source.clone()];
+        let progress = Arc::new(Transfer::new(&paths, Operation::Copy(destination.clone())));
+        progress.cancel();
+        let job = Job::Transfer { paths, folder: destination.clone(), cut: false, sequence: None };
+
+        assert!(!job.run(0, Some(&progress)).unwrap());
+        assert!(source.is_file());
+        assert!(!destination.join("cancel.bin").exists());
     }
 }

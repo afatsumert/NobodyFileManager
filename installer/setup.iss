@@ -1,5 +1,5 @@
 #ifndef AppVersion
-  #define AppVersion "0.1.3"
+  #define AppVersion "0.1.4"
 #endif
 
 [Setup]
@@ -29,6 +29,9 @@ Name: "turkish"; MessagesFile: "compiler:Languages\Turkish.isl"
 
 [Files]
 Source: "..\target\release\nfm.exe"; DestDir: "{app}"; Flags: ignoreversion
+
+[UninstallRun]
+Filename: "{app}\nfm.exe"; Parameters: "--restore-folder-default"; RunOnceId: "RestoreFolderDefault"; Flags: skipifdoesntexist
 
 [Icons]
 Name: "{autoprograms}\NobodyFileManager"; Filename: "{app}\nfm.exe"

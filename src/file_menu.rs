@@ -1,15 +1,19 @@
 use crate::i18n::{text as tr, interpolate as trf};
 use crate::{
     browser::{Sort, SortField},
+    clipboard_center::{self, TextExportFormat},
     file_ops::{self, Job},
     glass,
     icons::{self, Icon},
+    open_with,
 };
 use eframe::egui::{self, Align, Color32, Id, Key, Layout, RichText, TextEdit, Ui, vec2};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub enum Command {
     Open,
+    OpenWith { handler_name: String },
+    OpenWithDialog,
     NewTab,
     OpenInSplit,
     NewWindow,
@@ -21,6 +25,8 @@ pub enum Command {
     FolderColor,
     Paste { inside: bool },
     PasteShortcut { inside: bool },
+    PasteImage { inside: bool },
+    PasteText { format: Option<TextExportFormat>, inside: bool },
     New { directory: bool },
     Rename,
     ApplyRename(Job),
@@ -48,6 +54,8 @@ fn choose(ui: &mut Ui, label: &str, enabled: bool, command: Command, result: &mu
         Command::Paste { inside: false } => (Icon::Paste, "Ctrl+V"),
         Command::Paste { inside: true } => (Icon::Paste, ""),
         Command::PasteShortcut { .. } => (Icon::Link, ""),
+        Command::PasteImage { inside: false } => (Icon::Picture, "Ctrl+V"),
+        Command::PasteImage { inside: true } => (Icon::Picture, ""),
         Command::Rename => (Icon::Rename, "F2"),
         Command::Delete => (Icon::Delete, "Del"),
         Command::Properties => (Icon::Info, ""),
@@ -67,6 +75,7 @@ fn choose(ui: &mut Ui, label: &str, enabled: bool, command: Command, result: &mu
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn context(
     ui: &mut Ui,
     submenus: &mut glass::Submenus,
@@ -75,6 +84,7 @@ pub fn context(
     selected_folder: bool,
     selected_shortcut: bool,
     selected_archive: bool,
+    selected_file_path: Option<&Path>,
     has_folder: bool,
     sort: Sort,
     busy: bool,
@@ -83,10 +93,36 @@ pub fn context(
     ui.set_width(248.0);
     let can_paste_shortcut = has_folder && !busy && file_ops::can_paste();
     let can_paste = can_paste_shortcut || (has_folder && !busy && file_ops::can_paste_remote());
+    let can_paste_img = !can_paste && has_folder && !busy && clipboard_center::can_paste_image();
+    let can_paste_txt = !can_paste && !can_paste_img && has_folder && !busy && clipboard_center::can_paste_text();
     let can_open_target = selected_folder || selected_shortcut || selected_archive;
     if on_item && selected > 0 {
         if selected == 1 {
             choose(ui, tr("open"), true, Command::Open, result);
+            // Tek bir dosya seçiliyken Windows'un "Birlikte aç" uygulama listesini alt menü olarak sunar.
+            if let Some(file_path) = selected_file_path
+                && !selected_folder
+                && !selected_shortcut
+            {
+                submenus.button(ui, Icon::Open, tr("open_with"), true, 240.0, |ui| {
+                    let apps = open_with::list_for_path(file_path);
+                    for app in &apps {
+                        if icons::menu_item(ui, Icon::Open, &app.ui_name, "", true).clicked() {
+                            *result = Some(Command::OpenWith {
+                                handler_name: app.handler_name.clone(),
+                            });
+                            ui.close_menu();
+                        }
+                    }
+                    if !apps.is_empty() {
+                        ui.separator();
+                    }
+                    if icons::menu_item(ui, Icon::Settings, tr("choose_another_app"), "", true).clicked() {
+                        *result = Some(Command::OpenWithDialog);
+                        ui.close_menu();
+                    }
+                });
+            }
             if can_open_target {
                 choose(ui, tr("open_in_new_tab"), true, Command::NewTab, result);
                 choose(ui, tr("open_in_split_view"), true, Command::OpenInSplit, result);
@@ -113,6 +149,12 @@ pub fn context(
         if selected == 1 && selected_folder {
             choose(ui, tr("paste_into_this_folder"), can_paste, Command::Paste { inside: true }, result);
             choose(ui, tr("paste_as_shortcut"), can_paste_shortcut, Command::PasteShortcut { inside: true }, result);
+            if can_paste_img {
+                choose(ui, tr("paste_image"), true, Command::PasteImage { inside: true }, result);
+            }
+            if can_paste_txt {
+                paste_text_submenu(ui, submenus, true, result);
+            }
         }
         ui.separator();
         choose(ui, tr("rename"), selected == 1 && !busy, Command::Rename, result);
@@ -125,6 +167,12 @@ pub fn context(
         choose(ui, tr("paste"), can_paste,
             Command::Paste { inside: false }, result);
         choose(ui, tr("paste_as_shortcut"), can_paste_shortcut, Command::PasteShortcut { inside: false }, result);
+        if can_paste_img {
+            choose(ui, tr("paste_image"), true, Command::PasteImage { inside: false }, result);
+        }
+        if can_paste_txt {
+            paste_text_submenu(ui, submenus, false, result);
+        }
         submenus.button(ui, Icon::Add, tr("new"), has_folder && !busy, 235.0, |ui| {
             choose(ui, tr("folder"), true, Command::New { directory: true }, result);
             choose(ui, tr("empty_file"), true, Command::New { directory: false }, result);
@@ -139,6 +187,26 @@ pub fn context(
     });
 }
 
+// Panodaki metni TXT, Word (.docx), JSON, XML veya HTML olarak kaydetmek için alt menü çizer.
+fn paste_text_submenu(
+    ui: &mut Ui,
+    submenus: &mut glass::Submenus,
+    inside: bool,
+    result: &mut Option<Command>,
+) {
+    submenus.button(ui, Icon::FileText, tr("paste_text_as"), true, 215.0, |ui| {
+        for fmt in TextExportFormat::ALL {
+            if icons::menu_item(ui, Icon::FileText, tr(fmt.menu_label_key()), "", true).clicked() {
+                *result = Some(Command::PasteText {
+                    format: Some(fmt),
+                    inside,
+                });
+                ui.close_menu();
+            }
+        }
+    });
+}
+
 pub fn sort_options(ui: &mut Ui, sort: Sort, result: &mut Option<Command>) {
     for (field, label) in [
         (SortField::Name, tr("name")),
@@ -148,7 +216,7 @@ pub fn sort_options(ui: &mut Ui, sort: Sort, result: &mut Option<Command>) {
         (SortField::Size, tr("size")),
     ] {
         if ui.selectable_label(sort.field == field, label).clicked() {
-            *result = Some(Command::Sort(Sort { field, ..sort }));
+            *result = Some(Command::Sort(sort.with_field(field)));
             ui.close_menu();
         }
     }
@@ -158,6 +226,11 @@ pub fn sort_options(ui: &mut Ui, sort: Sort, result: &mut Option<Command>) {
             *result = Some(Command::Sort(Sort { descending, ..sort }));
             ui.close_menu();
         }
+    }
+    ui.separator();
+    if ui.selectable_label(sort.folders_first, tr("keep_folders_on_top")).clicked() {
+        *result = Some(Command::Sort(Sort { folders_first: !sort.folders_first, ..sort }));
+        ui.close_menu();
     }
 }
 

@@ -1,0 +1,23 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.locale.1.9.0.schema.json
+PackageIdentifier: CoMert.NobodyFileManager
+PackageVersion: 0.1.3
+PackageLocale: tr-TR
+Publisher: CoMert
+PublisherUrl: https://github.com/afatsumert/NobodyFileManager
+PublisherSupportUrl: https://github.com/afatsumert/NobodyFileManager/issues
+PackageName: NobodyFileManager
+PackageUrl: https://github.com/afatsumert/NobodyFileManager
+License: MIT
+LicenseUrl: https://github.com/afatsumert/NobodyFileManager/blob/main/LICENSE
+ShortDescription: Rust ile geliştirilmiş hızlı ve modern Windows dosya yöneticisi — bölünmüş görünüm, FTP/FTPS, dahili arşiv gezintisi, 3D/medya önizleme paneli, WebView2 sekmeleri ve PowerShell terminali tek pencerede.
+Tags:
+- dosya-yoneticisi
+- explorer-alternatifi
+- windows
+- rust
+- ftp
+- arsiv
+- acik-kaynak
+ReleaseNotesUrl: https://github.com/afatsumert/NobodyFileManager/releases/tag/v0.1.3
+ManifestType: locale
+ManifestVersion: 1.9.0
